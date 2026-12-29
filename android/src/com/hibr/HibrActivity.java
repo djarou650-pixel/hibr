@@ -22,7 +22,7 @@ public class HibrActivity extends Activity {
         s.setAllowFileAccess(true);
         s.setAllowFileAccessFromFileURLs(true);
         web.setWebViewClient(new WebViewClient());
-        web.loadUrl(DEFAULT_URL);
+        web.loadUrl("file:///android/assets/index.html");
         root.addView(web);
         setContentView(root);
     }
