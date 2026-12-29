@@ -9,7 +9,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 
 public class HibrActivity extends Activity {
-    private static final String DEFAULT_URL = "http://192.168.100.2:8000";
+    private static final String DEFAULT_URL = "https://hibr.onrender.com";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
