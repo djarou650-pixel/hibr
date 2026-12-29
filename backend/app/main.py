@@ -1,0 +1,982 @@
+"""FastAPI application for Hibr — personal auto-translating manga library."""
+from __future__ import annotations
+
+import io
+import json
+import logging
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import zipfile
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from sqlalchemy import select
+
+from . import mangadex as md
+from . import models, pipeline
+from .config import BASE_DIR, COVERS_DIR, DB_PATH, DEFAULT_FONT_KEY, available_fonts, ensure_dirs
+from .database import Base, engine, run_migrations, session_scope
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("hibr")
+
+FRONTEND_DIR = BASE_DIR / "frontend"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_dirs()
+    Base.metadata.create_all(engine)
+    run_migrations()
+    pipeline.start_background()
+    logger.info("Hibr backend ready (data dir: %s)", pipeline.CHAPTERS_DIR.parent)
+    try:
+        yield
+    finally:
+        pipeline.stop_background()
+
+
+app = FastAPI(title="Hibr", description="مكتبة مانغا شخصية بترجمة عربية تلقائية", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _iso(dt: datetime | None) -> str | None:
+    return dt.isoformat() + "Z" if dt else None
+
+
+def _parse_tags(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        val = json.loads(raw)
+        return [str(x) for x in val] if isinstance(val, list) else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _serialize_job(job: models.Job | None) -> dict | None:
+    if job is None:
+        return None
+    return {
+        "id": job.id,
+        "status": job.status,
+        "progress": job.progress,
+        "message": job.message,
+        "error": job.error,
+        "created_at": _iso(job.created_at),
+        "started_at": _iso(job.started_at),
+        "finished_at": _iso(job.finished_at),
+    }
+
+
+def _latest_job_map(session, chapter_ids: list[int]) -> dict[int, models.Job]:
+    if not chapter_ids:
+        return {}
+    jobs = list(
+        session.scalars(
+            select(models.Job).where(models.Job.chapter_id.in_(chapter_ids)).order_by(models.Job.id)
+        )
+    )
+    latest: dict[int, models.Job] = {}
+    for job in jobs:
+        latest[job.chapter_id] = job
+    return latest
+
+
+def _serialize_chapter(
+    ch: models.Chapter, job: models.Job | None = None, downloaded: bool | None = None
+) -> dict:
+    data = {
+        "id": ch.id,
+        "manga_id": ch.manga_id,
+        "number": ch.number,
+        "title": ch.title,
+        "volume": ch.volume,
+        "language": ch.language,
+        "status": ch.status,
+        "is_translated": ch.is_translated,
+        "pages_count": ch.pages_count,
+        "is_new": ch.is_new,
+        "read": ch.read,
+        "last_page": ch.last_page,
+        "last_read_at": _iso(ch.last_read_at),
+        "error": ch.error,
+        "publish_at": _iso(ch.publish_at),
+        "group_name": ch.group_name,
+        "created_at": _iso(ch.created_at),
+    }
+    if job is not None:
+        data["job"] = _serialize_job(job)
+    if downloaded is not None:
+        data["downloaded"] = downloaded
+    return data
+
+
+def _serialize_manga_brief(manga: models.Manga) -> dict:
+    return {
+        "id": manga.id,
+        "title": manga.title,
+        "title_ar": manga.title_ar,
+        "cover_url": f"/api/covers/{manga.id}" if manga.cover_file else None,
+        "year": manga.year,
+        "status": manga.status,
+        "tags": _parse_tags(manga.tags),
+        "auto_translate": manga.auto_translate,
+        "last_error": manga.last_error,
+        "last_checked_at": _iso(manga.last_checked_at),
+        "added_at": _iso(manga.added_at),
+    }
+
+
+def _manga_detail(manga_id: str) -> dict:
+    with session_scope() as s:
+        manga = s.get(models.Manga, manga_id)
+        if manga is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة")
+        chapters = list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga_id)))
+        chapters = pipeline.sort_chapters(chapters)
+        jobs = _latest_job_map(s, [c.id for c in chapters])
+        chapter_list = []
+        for c in reversed(chapters):
+            downloaded = pipeline.chapter_has_offline(c.id)
+            chapter_list.append(_serialize_chapter(c, jobs.get(c.id), downloaded=downloaded))
+        total = len(chapters)
+        new_count = sum(1 for c in chapters if c.is_new)
+        translating = sum(1 for c in chapters if c.status in ("queued", "translating"))
+        translated = sum(1 for c in chapters if c.is_translated)
+        unread = sum(1 for c in chapters if not c.read)
+        data = _serialize_manga_brief(manga)
+        data.update(
+            {
+                "description": manga.description,
+                "original_language": manga.original_language,
+                "last_new_chapter_at": _iso(manga.last_new_chapter_at),
+                "watch_started_at": _iso(manga.watch_started_at),
+                "stats": {
+                    "total": total,
+                    "new": new_count,
+                    "translating": translating,
+                    "translated": translated,
+                    "unread": unread,
+                    "failed": sum(1 for c in chapters if c.status == "failed"),
+                    "paused": sum(1 for c in chapters if c.status == "paused"),
+                    "ignored": sum(1 for c in chapters if c.status == "ignored"),
+                    "untranslated": sum(
+                        1 for c in chapters if not c.is_translated and c.status in ("available", "ignored", "failed")
+                    ),
+                },
+                "chapters": chapter_list,
+            }
+        )
+        return data
+
+
+def _chapter_detail(chapter_id: int) -> dict:
+    with session_scope() as s:
+        ch = s.get(models.Chapter, chapter_id)
+        if ch is None:
+            raise HTTPException(status_code=404, detail="الفصل غير موجود")
+        manga = s.get(models.Manga, ch.manga_id)
+        siblings = pipeline.sort_chapters(
+            list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == ch.manga_id)))
+        )
+        idx = next((i for i, c in enumerate(siblings) if c.id == ch.id), None)
+        prev_id = siblings[idx - 1].id if idx is not None and idx > 0 else None
+        next_id = siblings[idx + 1].id if idx is not None and idx < len(siblings) - 1 else None
+        jobs = _latest_job_map(s, [ch.id])
+        data = _serialize_chapter(ch, jobs.get(ch.id), downloaded=pipeline.chapter_has_offline(ch.id))
+        pages_count = ch.pages_count or 0
+        if not pages_count:
+            pages_count = len(
+                list(s.scalars(select(models.Page.id).where(models.Page.chapter_id == ch.id)))
+            )
+        data.update(
+            {
+                "pages_count": pages_count,
+                "failed_pages": pipeline.page_errors(ch.id),
+                "manga": {
+                    "id": manga.id,
+                    "title": manga.title,
+                    "title_ar": manga.title_ar,
+                    "cover_url": f"/api/covers/{manga.id}" if manga.cover_file else None,
+                }
+                if manga
+                else None,
+                "prev_id": prev_id,
+                "next_id": next_id,
+                "position": (idx + 1) if idx is not None else None,
+                "chapters_total": len(siblings),
+            }
+        )
+        return data
+
+
+# ---------------------------------------------------------------------------
+# Request bodies
+# ---------------------------------------------------------------------------
+
+class AddLibraryBody(BaseModel):
+    manga_id: str
+    auto_translate: Optional[bool] = None
+
+
+class UpdateMangaBody(BaseModel):
+    auto_translate: Optional[bool] = None
+
+
+class ProgressBody(BaseModel):
+    last_page: int = 0
+    read: Optional[bool] = None
+
+
+class SettingsBody(BaseModel):
+    auto_translate_new: Optional[bool] = None
+    poll_minutes: Optional[float] = None
+    translation_provider: Optional[str] = None
+    arabic_font: Optional[str] = None
+    text_scale: Optional[float] = None
+    min_font_size: Optional[int] = None
+    caption_style: Optional[str] = None
+    llm_base_url: Optional[str] = None
+    llm_model: Optional[str] = None
+    llm_api_key: Optional[str] = None
+
+
+class LayoutBody(BaseModel):
+    blocks: list[dict] = []
+
+
+class GlossaryBody(BaseModel):
+    entries: list[dict] = []
+
+
+class MoreBody(BaseModel):
+    count: int = 50
+
+
+class BulkBody(BaseModel):
+    limit: int = 50
+    include_failed: bool = False
+
+
+class CleanupBody(BaseModel):
+    keep_recent: int = 5
+
+
+class AutostartBody(BaseModel):
+    enabled: bool = True
+
+
+# ---------------------------------------------------------------------------
+# API routes
+# ---------------------------------------------------------------------------
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"ok": True, "app": "hibr"}
+
+
+@app.get("/api/search")
+def search(q: str = Query(default="", max_length=120)) -> dict:
+    try:
+        results = md.search_manga(q.strip() or None, limit=20)
+    except md.MangaDexError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    with session_scope() as s:
+        ids = set(s.scalars(select(models.Manga.id)))
+    for item in results:
+        item["in_library"] = item["id"] in ids
+        # Covers are proxied and cached locally: MangaDex rejects browser
+        # hot-linking, so even not-yet-added manga go through /api/covers.
+        item["cover_url"] = f"/api/covers/{item['id']}" if item.get("cover_remote") else None
+    return {"results": results}
+
+
+@app.post("/api/library")
+def add_library(body: AddLibraryBody) -> dict:
+    try:
+        result = pipeline.add_to_library(body.manga_id.strip(), body.auto_translate)
+    except md.MangaDexError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    detail = _manga_detail(body.manga_id.strip())
+    detail["sync_result"] = result
+    return detail
+
+
+@app.get("/api/library")
+def list_library() -> dict:
+    with session_scope() as s:
+        mangas = list(s.scalars(select(models.Manga).order_by(models.Manga.added_at.desc())))
+        items = []
+        continue_items = []
+        for manga in mangas:
+            chapters = list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga.id)))
+            chapters = pipeline.sort_chapters(chapters)
+            jobs = _latest_job_map(s, [c.id for c in chapters if c.status in ("queued", "translating")])
+            latest = chapters[-1] if chapters else None
+            last_read = max(
+                (c for c in chapters if c.last_read_at is not None),
+                key=lambda c: c.last_read_at,
+                default=None,
+            )
+            data = _serialize_manga_brief(manga)
+            data.update(
+                {
+                    "chapters_count": len(chapters),
+                    "chapters_read": sum(1 for c in chapters if c.read),
+                    "new_count": sum(1 for c in chapters if c.is_new),
+                    "translating_count": sum(1 for c in chapters if c.status in ("queued", "translating")),
+                    "failed_count": sum(1 for c in chapters if c.status == "failed"),
+                    "translating": next(
+                        (
+                            {
+                                "chapter_id": c.id,
+                                "number": c.number,
+                                "status": c.status,
+                                "progress": (jobs[c.id].progress if c.id in jobs else 0),
+                            }
+                            for c in reversed(chapters)
+                            if c.status in ("queued", "translating")
+                        ),
+                        None,
+                    ),
+                    "last_read": {
+                        "chapter_id": last_read.id,
+                        "number": last_read.number,
+                        "last_page": last_read.last_page,
+                        "pages_count": last_read.pages_count,
+                        "read": last_read.read,
+                        "last_read_at": _iso(last_read.last_read_at),
+                    }
+                    if last_read
+                    else None,
+                    "latest_chapter": {
+                        "id": latest.id,
+                        "number": latest.number,
+                        "status": latest.status,
+                        "is_new": latest.is_new,
+                        "read": latest.read,
+                    }
+                    if latest
+                    else None,
+                }
+            )
+            items.append(data)
+            if last_read is not None:
+                continue_items.append(
+                    {
+                        "manga_id": manga.id,
+                        "manga_title": manga.title,
+                        "manga_title_ar": manga.title_ar,
+                        "cover_url": data.get("cover_url"),
+                        "chapter_id": last_read.id,
+                        "number": last_read.number,
+                        "last_page": last_read.last_page,
+                        "pages_count": last_read.pages_count,
+                        "read": last_read.read,
+                        "last_read_at": _iso(last_read.last_read_at),
+                        "total_chapters": len(chapters),
+                        "chapters_read": data["chapters_read"],
+                    }
+                )
+        continue_items.sort(key=lambda x: x.get("last_read_at") or "", reverse=True)
+    return {"items": items, "continue": continue_items[:6]}
+
+
+@app.get("/api/library/{manga_id}")
+def get_library_manga(manga_id: str) -> dict:
+    return _manga_detail(manga_id)
+
+
+@app.patch("/api/library/{manga_id}")
+def patch_library_manga(manga_id: str, body: UpdateMangaBody) -> dict:
+    with session_scope() as s:
+        manga = s.get(models.Manga, manga_id)
+        if manga is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة")
+        if body.auto_translate is not None:
+            manga.auto_translate = body.auto_translate
+    return _manga_detail(manga_id)
+
+
+@app.delete("/api/library/{manga_id}")
+def delete_library_manga(manga_id: str) -> dict:
+    with session_scope() as s:
+        manga = s.get(models.Manga, manga_id)
+        if manga is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة")
+        chapter_ids = list(s.scalars(select(models.Chapter.id).where(models.Chapter.manga_id == manga_id)))
+        s.delete(manga)
+    # Remove files on disk (best effort, after DB commit).
+    import shutil
+
+    for cid in chapter_ids:
+        shutil.rmtree(pipeline.CHAPTERS_DIR / str(cid), ignore_errors=True)
+    cover = COVERS_DIR / f"{manga_id}.jpg"
+    if cover.exists():
+        try:
+            cover.unlink()
+        except OSError:
+            pass
+    return {"ok": True}
+
+
+@app.post("/api/library/{manga_id}/sync")
+def sync_library_manga(manga_id: str) -> dict:
+    try:
+        result = pipeline.sync_manga(manga_id, initial=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except md.MangaDexError as exc:
+        with session_scope() as s:
+            manga = s.get(models.Manga, manga_id)
+            if manga is not None:
+                manga.last_error = str(exc)[:500]
+                manga.last_checked_at = models.utcnow()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    detail = _manga_detail(manga_id)
+    detail["sync_result"] = result
+    return detail
+
+
+@app.post("/api/library/{manga_id}/more")
+def more_library_manga(manga_id: str, body: MoreBody) -> dict:
+    try:
+        result = pipeline.import_more_chapters(manga_id, body.count)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة") from exc
+    except md.MangaDexError as exc:
+        raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
+    detail = _manga_detail(manga_id)
+    detail["sync_result"] = result
+    return detail
+
+
+@app.post("/api/library/{manga_id}/translate-untranslated")
+def translate_untranslated(manga_id: str, body: BulkBody) -> dict:
+    try:
+        result = pipeline.bulk_translate(manga_id, body.limit, body.include_failed)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة") from exc
+    return result
+
+
+@app.post("/api/library/{manga_id}/rerender")
+def rerender_library_manga(manga_id: str) -> dict:
+    with session_scope() as s:
+        if s.get(models.Manga, manga_id) is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة")
+        chapters = list(
+            s.scalars(
+                select(models.Chapter).where(
+                    models.Chapter.manga_id == manga_id,
+                    models.Chapter.is_translated == True,  # noqa: E712
+                    models.Chapter.language != "ar",
+                )
+            )
+        )
+        chapter_ids = [c.id for c in chapters]
+    rerendered = 0
+    skipped = 0
+    chapters_done = 0
+    for cid in chapter_ids:
+        try:
+            res = pipeline.rerender_chapter(cid)
+        except Exception:  # noqa: BLE001
+            logger.exception("rerender failed for chapter %s", cid)
+            skipped += 1
+            continue
+        rerendered += int(res.get("rerendered") or 0)
+        skipped += int(res.get("skipped") or 0)
+        chapters_done += 1
+    return {"chapters": chapters_done, "rerendered": rerendered, "skipped": skipped}
+
+
+@app.get("/api/library/{manga_id}/glossary")
+def get_glossary(manga_id: str) -> dict:
+    try:
+        entries = pipeline.get_glossary(manga_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة") from exc
+    return {"entries": entries}
+
+
+@app.put("/api/library/{manga_id}/glossary")
+def put_glossary(manga_id: str, body: GlossaryBody) -> dict:
+    if len(body.entries) > 500:
+        raise HTTPException(status_code=400, detail="الحد الأقصى 500 مصطلح في القاموس")
+    try:
+        entries = pipeline.replace_glossary(manga_id, body.entries)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة") from exc
+    return {"entries": entries}
+
+
+@app.get("/api/chapters/{chapter_id}")
+def get_chapter(chapter_id: int) -> dict:
+    return _chapter_detail(chapter_id)
+
+
+@app.post("/api/chapters/{chapter_id}/translate")
+def translate_chapter(chapter_id: int) -> dict:
+    try:
+        pipeline.enqueue_translation(chapter_id, priority=100)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return _chapter_detail(chapter_id)
+
+
+def _chapter_action(chapter_id: int, fn, *args) -> dict:
+    try:
+        fn(chapter_id, *args)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _chapter_detail(chapter_id)
+
+
+@app.post("/api/chapters/{chapter_id}/pause")
+def pause_chapter(chapter_id: int) -> dict:
+    return _chapter_action(chapter_id, pipeline.pause_chapter)
+
+
+@app.post("/api/chapters/{chapter_id}/cancel")
+def cancel_chapter(chapter_id: int) -> dict:
+    return _chapter_action(chapter_id, pipeline.cancel_chapter)
+
+
+@app.post("/api/chapters/{chapter_id}/resume")
+def resume_chapter(chapter_id: int) -> dict:
+    return _chapter_action(chapter_id, pipeline.resume_chapter)
+
+
+@app.post("/api/chapters/{chapter_id}/ignore")
+def ignore_chapter(chapter_id: int) -> dict:
+    return _chapter_action(chapter_id, pipeline.ignore_chapter)
+
+
+@app.post("/api/chapters/{chapter_id}/pages/{index}/retry")
+def retry_chapter_page(chapter_id: int, index: int) -> dict:
+    def _retry(cid: int, idx: int) -> None:
+        try:
+            pipeline.retry_page(cid, idx)
+        except ValueError as exc:
+            msg = str(exc)
+            if msg == "chapter not found":
+                raise ValueError("الفصل غير موجود") from exc
+            raise
+
+    return _chapter_action(chapter_id, _retry, index)
+
+
+@app.post("/api/chapters/{chapter_id}/rerender")
+def rerender_chapter(chapter_id: int) -> dict:
+    try:
+        result = pipeline.rerender_chapter(chapter_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="الفصل غير موجود") from exc
+    return result
+
+
+@app.post("/api/chapters/{chapter_id}/download")
+def download_chapter(chapter_id: int) -> dict:
+    try:
+        result = pipeline.download_chapter_offline(chapter_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="الفصل غير موجود") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
+    detail = _chapter_detail(chapter_id)
+    detail["download_result"] = result
+    return detail
+
+
+@app.get("/api/chapters/{chapter_id}/pages/{index}/layout")
+def get_page_layout(chapter_id: int, index: int) -> dict:
+    try:
+        layout = pipeline.get_page_layout(chapter_id, index)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="الصفحة غير موجودة") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
+    return {"layout": layout, "index": index, "chapter_id": chapter_id}
+
+
+@app.put("/api/chapters/{chapter_id}/pages/{index}/layout")
+def put_page_layout(chapter_id: int, index: int, body: LayoutBody) -> dict:
+    try:
+        result = pipeline.update_page_layout(chapter_id, index, body.blocks)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="الصفحة غير موجودة") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
+    return {
+        "layout": result["layout"],
+        "drawn": result["drawn"],
+        "rendered": True,
+        "index": index,
+        "chapter_id": chapter_id,
+    }
+
+
+@app.post("/api/chapters/{chapter_id}/progress")
+def update_progress(chapter_id: int, body: ProgressBody) -> dict:
+    with session_scope() as s:
+        ch = s.get(models.Chapter, chapter_id)
+        if ch is None:
+            raise HTTPException(status_code=404, detail="الفصل غير موجود")
+        ch.last_page = max(0, int(body.last_page))
+        ch.last_read_at = models.utcnow()
+        if body.read is not None:
+            ch.read = bool(body.read)
+            if ch.read:
+                ch.is_new = False
+        return _serialize_chapter(ch)
+
+
+@app.get("/api/chapters/{chapter_id}/pages/{index}")
+def get_chapter_page(chapter_id: int, index: int, src: str | None = None):
+    try:
+        # src=orig forces the untouched page even when an Arabic version exists.
+        path, mime, is_ar = pipeline.page_file_for_serving(chapter_id, index, prefer_original=(src == "orig"))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="الصفحة غير موجودة") from exc
+    except md.MangaDexError as exc:
+        raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
+    # Pages can be re-rendered by the bubble editor, so never cache them long-term.
+    headers = {"Cache-Control": "no-cache"}
+    return FileResponse(path, media_type=mime, headers=headers)
+
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+@app.get("/api/covers/{manga_id}")
+def get_cover(manga_id: str):
+    if not _UUID_RE.match(manga_id):
+        raise HTTPException(status_code=404, detail="not found")
+    with session_scope() as s:
+        manga = s.get(models.Manga, manga_id)
+        cover_file = manga.cover_file if manga is not None else None
+        cover_remote = manga.cover_remote if manga is not None else None
+        in_library = manga is not None
+    path = COVERS_DIR / cover_file if cover_file else None
+    cache_path = COVERS_DIR / f"{manga_id}.jpg"
+    if path is None or not path.exists():
+        path = cache_path if cache_path.exists() else None
+    if path is None and not cover_remote and not in_library:
+        # Search results (not in library yet): look up the cover on demand.
+        try:
+            cover_remote = md.get_manga(manga_id).get("cover_remote")
+        except Exception:  # noqa: BLE001
+            cover_remote = None
+    if path is None and cover_remote:
+        try:
+            md.fetch_cover(manga_id, cover_remote, cache_path)
+            if in_library:
+                with session_scope() as s:
+                    manga = s.get(models.Manga, manga_id)
+                    if manga is not None:
+                        manga.cover_file = f"{manga_id}.jpg"
+            path = cache_path if cache_path.exists() else None
+        except Exception:  # noqa: BLE001
+            path = None
+    if path is None or not path.exists():
+        raise HTTPException(status_code=404, detail="cover not found")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
+
+
+@app.get("/api/settings")
+def get_settings() -> dict:
+    try:
+        poll = float(pipeline.get_setting("poll_minutes", str(pipeline.POLL_INTERVAL_MINUTES)))
+    except ValueError:
+        poll = float(pipeline.POLL_INTERVAL_MINUTES)
+    llm = pipeline.llm_config()
+    return {
+        "auto_translate_new": pipeline.default_auto_translate(),
+        "poll_minutes": poll,
+        "translation_provider": pipeline.translation_provider(),
+        "arabic_font": pipeline.arabic_font_key(),
+        "text_scale": pipeline.text_scale(),
+        "min_font_size": pipeline.min_font_size(),
+        "caption_style": pipeline.caption_style(),
+        "llm_base_url": llm["base_url"],
+        "llm_model": llm["model"],
+        "llm_api_key_set": bool(llm["api_key"]),
+        "fonts": available_fonts(),
+    }
+
+
+@app.put("/api/settings")
+def put_settings(body: SettingsBody) -> dict:
+    if body.auto_translate_new is not None:
+        pipeline.set_setting("auto_translate_new", "1" if body.auto_translate_new else "0")
+    if body.poll_minutes is not None:
+        pipeline.set_setting("poll_minutes", str(max(2.0, float(body.poll_minutes))))
+    if body.translation_provider is not None:
+        provider = body.translation_provider.strip().lower()
+        if provider not in ("google", "mymemory", "local", "llm"):
+            raise HTTPException(status_code=400, detail="مزود الترجمة غير مدعوم")
+        pipeline.set_setting("translation_provider", provider)
+    if body.arabic_font is not None:
+        key = body.arabic_font.strip()
+        valid_keys = {f["key"] for f in available_fonts() if f.get("available")}
+        if key and key not in valid_keys:
+            raise HTTPException(status_code=400, detail="الخط المختار غير متاح على هذا الجهاز")
+        pipeline.set_setting("arabic_font", key or DEFAULT_FONT_KEY)
+    if body.text_scale is not None:
+        try:
+            scale = float(body.text_scale)
+        except (TypeError, ValueError):
+            scale = 1.0
+        pipeline.set_setting("text_scale", str(max(0.75, min(1.3, round(scale, 2)))))
+    if body.min_font_size is not None:
+        pipeline.set_setting("min_font_size", str(max(6, min(24, int(body.min_font_size)))))
+    if body.caption_style is not None:
+        style = body.caption_style.strip().lower()
+        if style not in ("box", "outline"):
+            raise HTTPException(status_code=400, detail="نمط النصوص الخارجية غير مدعوم")
+        pipeline.set_setting("caption_style", style)
+    if body.llm_base_url is not None:
+        pipeline.set_setting("llm_base_url", body.llm_base_url.strip()[:300] or "http://localhost:11434/v1")
+    if body.llm_model is not None:
+        pipeline.set_setting("llm_model", body.llm_model.strip()[:160])
+    if body.llm_api_key is not None:
+        pipeline.set_setting("llm_api_key", body.llm_api_key.strip()[:500])
+    return get_settings()
+
+
+# ---------------------------------------------------------------------------
+# Storage, backup/restore, auto-start
+# ---------------------------------------------------------------------------
+
+@app.get("/api/storage")
+def get_storage() -> dict:
+    return pipeline.storage_info()
+
+
+@app.post("/api/storage/cleanup")
+def cleanup_storage(body: CleanupBody) -> dict:
+    result = pipeline.cleanup_originals(body.keep_recent)
+    result["storage"] = pipeline.storage_info()
+    return result
+
+
+def _db_snapshot_bytes() -> bytes:
+    tmpdir = tempfile.mkdtemp(prefix="hibr-backup-")
+    dest_path = os.path.join(tmpdir, "hibr.db")
+    src = sqlite3.connect(str(DB_PATH))
+    dst = sqlite3.connect(dest_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    try:
+        with open(dest_path, "rb") as fh:
+            return fh.read()
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@app.get("/api/backup")
+def backup_download():
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", json.dumps({"app": "hibr", "created_at": _iso(models.utcnow()), "format": 1}, ensure_ascii=False))
+        zf.writestr("hibr.db", _db_snapshot_bytes())
+        if COVERS_DIR.exists():
+            for f in COVERS_DIR.iterdir():
+                if f.is_file():
+                    zf.write(f, f"covers/{f.name}")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M")
+    filename = f"hibr-backup-{stamp}.zip"
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/backup/restore")
+async def backup_restore(request: Request) -> dict:
+    data = await request.body()
+    if not data or len(data) > 800 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="ملف النسخة الاحتياطية فارغ أو كبير جدًا")
+    tmpdir = tempfile.mkdtemp(prefix="hibr-restore-")
+    try:
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(data))
+        except zipfile.BadZipFile as exc:
+            raise HTTPException(status_code=400, detail="الملف ليس نسخة احتياطية صالحة (ZIP)") from exc
+        with zf:
+            names = zf.namelist()
+            candidates = [n for n in names if n == "hibr.db" or n.endswith("/hibr.db")]
+            if not candidates:
+                raise HTTPException(status_code=400, detail="النسخة الاحتياطية لا تحتوي على قاعدة بيانات hibr.db")
+            db_bytes = zf.read(candidates[0])
+            if not db_bytes.startswith(b"SQLite format 3\x00"):
+                raise HTTPException(status_code=400, detail="قاعدة البيانات داخل النسخة غير صالحة")
+            tmp_db = os.path.join(tmpdir, "hibr.db")
+            with open(tmp_db, "wb") as fh:
+                fh.write(db_bytes)
+            try:
+                check = sqlite3.connect(tmp_db)
+                try:
+                    if str(check.execute("PRAGMA integrity_check").fetchone()[0]).lower() != "ok":
+                        raise HTTPException(status_code=400, detail="قاعدة البيانات داخل النسخة تالفة")
+                    tables = {r[0] for r in check.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if not {"manga", "chapters"}.issubset(tables):
+                        raise HTTPException(status_code=400, detail="النسخة لا تنتمي إلى تطبيق حِبْر")
+                finally:
+                    check.close()
+            except sqlite3.DatabaseError as exc:
+                raise HTTPException(status_code=400, detail="قاعدة البيانات داخل النسخة غير صالحة") from exc
+
+            # Extract covers first (only plain image files, no paths).
+            covers_tmp = os.path.join(tmpdir, "covers")
+            os.makedirs(covers_tmp, exist_ok=True)
+            for name in names:
+                if name.startswith("covers/") and not name.endswith("/"):
+                    base = os.path.basename(name)
+                    if not base or base != name.split("/", 1)[1]:
+                        continue
+                    if not base.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                        continue
+                    with open(os.path.join(covers_tmp, base), "wb") as fh:
+                        fh.write(zf.read(name))
+
+        # Swap the database: stop workers, dispose pooled connections, replace files.
+        pipeline.stop_background()
+        engine.dispose()
+        for suffix in ("-wal", "-shm"):
+            try:
+                Path(str(DB_PATH) + suffix).unlink()
+            except FileNotFoundError:
+                pass
+        os.replace(tmp_db, str(DB_PATH))
+        COVERS_DIR.mkdir(parents=True, exist_ok=True)
+        for f in Path(covers_tmp).iterdir():
+            if f.is_file():
+                shutil.copyfile(f, COVERS_DIR / f.name)
+        engine.dispose()
+        Base.metadata.create_all(engine)
+        run_migrations()
+        pipeline.start_background()
+        return {"ok": True}
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _autostart_command() -> str:
+    exe = Path(sys.executable)
+    pythonw = exe.with_name("pythonw.exe")
+    if pythonw.exists():
+        exe = pythonw
+    return f'"{exe}" "{BASE_DIR / "run.py"}" --no-browser'
+
+
+def _autostart_status() -> dict:
+    if not sys.platform.startswith("win"):
+        return {"supported": False, "enabled": False}
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_READ) as key:
+            try:
+                value, _ = winreg.QueryValueEx(key, "Hibr")
+                return {"supported": True, "enabled": bool(value), "command": _autostart_command()}
+            except FileNotFoundError:
+                return {"supported": True, "enabled": False, "command": _autostart_command()}
+    except OSError:
+        return {"supported": False, "enabled": False}
+
+
+@app.get("/api/autostart")
+def get_autostart() -> dict:
+    return _autostart_status()
+
+
+@app.post("/api/autostart")
+def set_autostart(body: AutostartBody) -> dict:
+    if not sys.platform.startswith("win"):
+        raise HTTPException(status_code=400, detail="التشغيل التلقائي مدعوم على ويندوز فقط")
+    import winreg
+
+    try:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as key:
+            if body.enabled:
+                winreg.SetValueEx(key, "Hibr", 0, winreg.REG_SZ, _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, "Hibr")
+                except FileNotFoundError:
+                    pass
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"تعذّر تحديث إعدادات التشغيل التلقائي: {exc}") from exc
+    return _autostart_status()
+
+
+@app.get("/api/activity")
+def activity() -> dict:
+    with session_scope() as s:
+        jobs = list(
+            s.scalars(select(models.Job).order_by(models.Job.id.desc()).limit(30))
+        )
+        items = []
+        for job in jobs:
+            ch = s.get(models.Chapter, job.chapter_id)
+            manga = s.get(models.Manga, ch.manga_id) if ch is not None else None
+            item = _serialize_job(job)
+            item.update(
+                {
+                    "chapter_id": job.chapter_id,
+                    "number": ch.number if ch else None,
+                    "manga_id": manga.id if manga else None,
+                    "manga_title": manga.title if manga else None,
+                }
+            )
+            items.append(item)
+    return {"items": items}
+
+
+# ---------------------------------------------------------------------------
+# Static frontend (mounted last so /api/* wins)
+# ---------------------------------------------------------------------------
+
+if FRONTEND_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
+
+
+@app.exception_handler(404)
+async def not_found(_request, exc):  # noqa: ANN001
+    return JSONResponse(status_code=404, content={"detail": getattr(exc, "detail", "Not found")})
