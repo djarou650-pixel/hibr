@@ -19,10 +19,10 @@
 
 ## المتطلبات
 
-- Windows 10/11 (يعمل أيضًا على Linux/macOS مع تعديل مسار الخط إن لزم)
+- Windows 10/11 أو Linux (مثل Render) — على Linux يُستخدم تلقائيًا خط Amiri Bold المرفق في `backend/assets/fonts/` إن لم تتوفر خطوط ويندوز
 - Python 3.11 أو أحدث
 - اتصال إنترنت (MangaDex + الترجمة السحابية). الترجمة المحلية (Argos) تعمل دون إنترنت.
-- خط عربي بولد لكتابة النصوص داخل الفقاعات؛ يُستخدم افتراضيًا `C:\Windows\Fonts\majallab.ttf` (مجلة) ويمكن اختيار خط آخر من الإعدادات (Arial / Tahoma / Segoe UI / Calibri / Traditional Arabic / Simplified Arabic).
+- خط عربي بولد لكتابة النصوص داخل الفقاعات؛ يُستخدم افتراضيًا `C:\Windows\Fonts\majallab.ttf` (مجلة) ويمكن اختيار خط آخر من الإعدادات (Arial / Tahoma / Segoe UI / Calibri / Traditional Arabic / Simplified Arabic / Amiri Bold المرفق).
 
 ### إعداد البيئة من الصفر (مرة واحدة)
 
