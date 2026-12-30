@@ -14,7 +14,7 @@ D:\manga-flow\android\assets\index.html ثم أعد بناء APK/AAB.
 احتفظ بهذا الملف؛ ستحتاجه لتوقيع أي تحديث مستقبلي على Google Play.
 
 بناء AAB (يتطلب JDK 17 + bundletool):
-1) aapt2 link --proto-format -o build\proto-base.apk --manifest AndroidManifest.xml -I <android.jar> --min-sdk-version 21 --target-sdk-version 34 --version-code 1 --version-name 1.0 -A assets build\compiled.zip
+1) aapt2 link --proto-format -o build\proto-base.apk --manifest AndroidManifest.xml -I <android-36\android.jar> --min-sdk-version 21 --target-sdk-version 36 --version-code 1 --version-name 1.0 -A assets build\compiled.zip
 2) فك ضغط proto-base.apk إلى build\proto-module ثم:
    - انقل AndroidManifest.xml إلى manifest\AndroidManifest.xml
    - أضف dex\classes.dex (من d8) و resources.pb و assets\
