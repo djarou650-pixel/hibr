@@ -30,3 +30,6 @@ services:
         generateValue: true
       - key: HIBR_ACCESS_PIN
         generateValue: true
+      # Check sources every 5 minutes so new chapters appear quickly.
+      - key: HIBR_POLL_INTERVAL_MINUTES
+        value: "5"
