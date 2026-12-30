@@ -22,8 +22,14 @@ POLL_PAGE_LIMIT = int(os.getenv("HIBR_POLL_PAGE_LIMIT", "100"))
 REQUEST_TIMEOUT = float(os.getenv("HIBR_REQUEST_TIMEOUT", "30"))
 DISABLE_WORKER = os.getenv("HIBR_DISABLE_WORKER", "0") == "1"
 
+# Open-source fonts bundled with the project so Arabic typesetting also works on
+# Linux hosts (e.g. Render) that do not ship the Windows fonts below.
+BUNDLED_FONTS_DIR = Path(__file__).resolve().parents[1] / "assets" / "fonts"
+BUNDLED_AMIRI_BOLD = str(BUNDLED_FONTS_DIR / "Amiri-Bold.ttf")
+
 # Font choices for Arabic typesetting: (key, Arabic label, file path). All are
-# standard Windows fonts with Arabic glyph coverage; the first available one wins.
+# standard Windows fonts with Arabic glyph coverage, plus the bundled Amiri Bold;
+# the first available one wins.
 ARABIC_FONT_OPTIONS: list[tuple[str, str, str]] = [
     ("majallab", "مجلة (Majalla Bold)", r"C:\Windows\Fonts\majallab.ttf"),
     ("arialbd", "Arial عريض", r"C:\Windows\Fonts\arialbd.ttf"),
@@ -32,6 +38,7 @@ ARABIC_FONT_OPTIONS: list[tuple[str, str, str]] = [
     ("calibrib", "Calibri عريض", r"C:\Windows\Fonts\calibrib.ttf"),
     ("tradbdo", "Traditional Arabic عريض", r"C:\Windows\Fonts\tradbdo.ttf"),
     ("arabtype", "Simplified Arabic عريض", r"C:\Windows\Fonts\arabtype.ttf"),
+    ("amiri", "أميري عريض (Amiri Bold)", BUNDLED_AMIRI_BOLD),
 ]
 DEFAULT_FONT_KEY = "majallab"
 
@@ -40,6 +47,8 @@ ARABIC_FONT_CANDIDATES = [
     r"C:\Windows\Fonts\arialbd.ttf",
     r"C:\Windows\Fonts\tahomabd.ttf",
     r"C:\Windows\Fonts\segoeuib.ttf",
+    "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf",
+    BUNDLED_AMIRI_BOLD,
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 ]
 
