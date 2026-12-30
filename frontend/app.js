@@ -85,6 +85,16 @@ function setPin(pin) {
   }
 }
 
+function getToken() {
+  try { return localStorage.getItem('hibr.token') || ''; } catch { return ''; }
+}
+function setToken(token) {
+  try {
+    if (token) localStorage.setItem('hibr.token', token);
+    else localStorage.removeItem('hibr.token');
+  } catch { /* storage may be unavailable */ }
+}
+
 function withPin(url) {
   const pin = getPin();
   if (!pin) return url;
@@ -112,6 +122,8 @@ async function api(path, { method = 'GET', body } = {}, retried = false) {
   const init = { method, headers: {} };
   const pin = getPin();
   if (pin) init.headers['X-Hibr-Pin'] = pin;
+  const token = getToken();
+  if (token) init.headers.Authorization = 'Bearer ' + token;
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -461,6 +473,114 @@ function modalHeader(title, subtitle) {
   );
 }
 
+
+/* --------------------------------------------------------------------------
+   Accounts
+   -------------------------------------------------------------------------- */
+
+const USER_STATUS = { reading: 'أقرأها الآن', completed: 'أنهيتها', plan_to_read: 'أخطط لقراءتها' };
+
+function updateAccountNav() {
+  const btn = document.getElementById('nav-account');
+  if (!btn) return;
+  const label = btn.querySelector('span');
+  if (label) label.textContent = state.user ? state.user.username : 'تسجيل الدخول';
+  btn.title = state.user ? `حساب ${state.user.username}` : 'إنشاء حساب أو تسجيل الدخول';
+}
+
+async function loadMe() {
+  try {
+    const d = await api('/auth/me');
+    state.user = d.user || null;
+    if (!state.user && getToken()) setToken('');
+  } catch {
+    state.user = null;
+  }
+  updateAccountNav();
+}
+
+function requireLogin(message) {
+  if (state.user) return true;
+  toast(message || 'سجّل الدخول أولًا لحفظ مكتبتك وتقدم القراءة.', 'info');
+  openAuthModal('login');
+  return false;
+}
+
+function openAuthModal(mode = 'login') {
+  let current = mode;
+  const body = el('div', { class: 'auth-body' });
+  const modal = el('div', { class: 'modal auth-modal', role: 'dialog', 'aria-modal': 'true' },
+    modalHeader('حساب حِبْر', 'مكتبتك وتقدم قراءتك محفوظان في حسابك'),
+    el('div', { class: 'modal-body' }, body));
+  const draw = () => {
+    const isLogin = current === 'login';
+    const username = el('input', { class: 'auth-input', type: 'text', autocomplete: 'username',
+      placeholder: 'اسم المستخدم', 'aria-label': 'اسم المستخدم' });
+    const password = el('input', { class: 'auth-input', type: 'password',
+      autocomplete: isLogin ? 'current-password' : 'new-password',
+      placeholder: 'كلمة المرور (8 أحرف على الأقل)', 'aria-label': 'كلمة المرور' });
+    const error = el('div', { class: 'error-box hidden' }, icon('alert'), el('div', {}));
+    const submit = el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button' },
+      isLogin ? 'تسجيل الدخول' : 'إنشاء الحساب');
+    const doSubmit = async () => {
+      submit.disabled = true;
+      error.classList.add('hidden');
+      try {
+        const d = await api(isLogin ? '/auth/login' : '/auth/register', {
+          method: 'POST',
+          body: { username: username.value.trim(), password: password.value },
+        });
+        setToken(d.token);
+        state.user = d.user;
+        updateAccountNav();
+        closeModal();
+        toast(isLogin ? `أهلًا بعودتك، ${d.user.username}` : `أهلًا بك في حِبْر، ${d.user.username}`, 'success');
+        state.library.items = null;
+        state.home = null;
+        if (state.route.name === 'library') render();
+      } catch (e) {
+        error.classList.remove('hidden');
+        error.lastChild.textContent = e.message;
+        submit.disabled = false;
+      }
+    };
+    submit.addEventListener('click', doSubmit);
+    password.addEventListener('keydown', (e) => { if (e.key === 'Enter') doSubmit(); });
+    body.replaceChildren(
+      el('div', { class: 'auth-tabs' },
+        el('button', { type: 'button', class: 'auth-tab' + (isLogin ? ' active' : ''),
+          onclick: () => { current = 'login'; draw(); } }, 'تسجيل الدخول'),
+        el('button', { type: 'button', class: 'auth-tab' + (!isLogin ? ' active' : ''),
+          onclick: () => { current = 'register'; draw(); } }, 'حساب جديد')),
+      error, username, password, submit,
+      el('p', { class: 'modal-note' }, 'أول حساب يُنشأ على هذا الخادم يرث المكتبة وتقدم القراءة الحاليين.'));
+    username.focus();
+  };
+  if (state.user) {
+    const logout = el('button', { class: 'btn btn-danger-ghost btn-lg auth-submit', type: 'button' }, 'تسجيل الخروج');
+    logout.addEventListener('click', async () => {
+      try { await api('/auth/logout', { method: 'POST' }); } catch { /* */ }
+      setToken('');
+      state.user = null;
+      state.library.items = null;
+      state.home = null;
+      updateAccountNav();
+      closeModal();
+      toast('تم تسجيل الخروج.', 'success');
+      if (state.route.name === 'library') render();
+    });
+    body.replaceChildren(
+      el('div', { class: 'auth-profile' },
+        el('div', { class: 'auth-avatar' }, firstLetter(state.user.username)),
+        el('div', {}, el('b', {}, state.user.username),
+          el('div', { class: 'modal-note' }, 'مكتبتك وسجل قراءتك في الأسفل بالصفحة الرئيسية'))),
+      logout);
+  } else {
+    draw();
+  }
+  mountModal(modal);
+}
+
 /* --------------------------------------------------------------------------
    Global state + routing
    -------------------------------------------------------------------------- */
@@ -488,6 +608,9 @@ const state = {
     adding: {},
     seq: 0,
   },
+  user: null,
+  home: null,
+  homeLoading: false,
   detail: null,
   detailPollTimer: null,
   reader: null,
@@ -543,6 +666,7 @@ function renderLibraryView() {
   const view = el('div', { class: 'view' }, renderHero(), region);
   app.append(view);
   renderLibraryRegion();
+  loadHome();
   loadLibrary();
 }
 
@@ -719,6 +843,105 @@ function scheduleLibraryPoll() {
   }, delay);
 }
 
+async function loadHome() {
+  if (state.homeLoading) return;
+  state.homeLoading = true;
+  try {
+    state.home = await api('/home');
+    if (state.home.user) state.user = state.home.user;
+    updateAccountNav();
+    applyLibraryData({ items: state.home.library || [], continue: state.home.continue || [] }, true);
+  } catch {
+    state.home = null;
+  }
+  state.homeLoading = false;
+  if (state.route.name === 'library' && state.search.results === null && !state.search.loading) {
+    renderLibraryRegion();
+  }
+}
+
+function renderHomeSection(title, items, opts = {}) {
+  if (!items || !items.length) return null;
+  const row = el('div', { class: 'home-row' });
+  items.forEach((item, idx) => {
+    const card = el('article', { class: 'manga-card home-card' });
+    const cover = el('div', { class: 'cover-wrap' }, coverNode(item));
+    if (opts.rank) cover.append(el('span', { class: 'rank-badge' }, String(idx + 1)));
+    if (item.in_library) cover.append(el('span', { class: 'badge' }, icon('check'), 'في مكتبتي'));
+    if (item.favorite) cover.append(el('span', { class: 'badge badge-fav' }, '★ مفضلة'));
+    card.append(cover, el('div', { class: 'manga-title', title: displayTitle(item) }, displayTitle(item)));
+    if (item.chapters_count) {
+      const pct = Math.round(100 * (item.chapters_read || 0) / item.chapters_count);
+      card.append(el('div', { class: 'card-progress' }, progressBar(pct),
+        el('span', {}, `قُرئ ${item.chapters_read || 0} من ${item.chapters_count}`)));
+    }
+    card.addEventListener('click', () => {
+      if (item.in_library || item.chapters_count) openManga(item.id);
+      else addManga(item);
+    });
+    row.append(card);
+  });
+  return el('section', { class: 'home-section' },
+    el('div', { class: 'section-head' },
+      el('h2', { class: 'section-title' }, title,
+        el('span', { class: 'section-count' }, `${items.length}`)),
+      opts.note ? el('span', { class: 'chip chip-soft' }, opts.note) : null),
+    row);
+}
+
+function renderHomeSections() {
+  const wrap = el('div', {});
+  const home = state.home;
+  if (!home) {
+    wrap.append(el('div', { class: 'manga-grid' }, Array.from({ length: 6 }, () =>
+      el('div', {}, el('div', { class: 'skeleton skeleton-cover' }),
+        el('div', { class: 'skeleton skeleton-line', style: { width: '80%' } })))));
+    return wrap;
+  }
+  const featured = (home.featured || [])[0];
+  if (featured) {
+    wrap.append(el('section', { class: 'featured' },
+      el('div', { class: 'featured-backdrop',
+        style: featured.cover_url ? { backgroundImage: `url("${featured.cover_url}")` } : {} }),
+      el('div', { class: 'featured-inner' },
+        el('div', { class: 'featured-cover' }, coverNode(featured)),
+        el('div', { class: 'featured-info' },
+          el('div', { class: 'hero-eyebrow' }, 'الأكثر شعبية الآن'),
+          el('h2', { class: 'featured-title' }, displayTitle(featured)),
+          el('p', { class: 'featured-sub' }, 'ابدأ من هنا: أعمال عربية يقرأها الجميع، وفصول تفتح بسرعة صفحة صفحة.'),
+          el('button', { class: 'btn btn-primary btn-lg', type: 'button',
+            onclick: () => (featured.in_library ? openManga(featured.id) : addManga(featured)) },
+            icon('play'), featured.in_library ? 'تابع القراءة' : 'أضف وابدأ القراءة')))));
+  }
+  const continueSection = renderContinueSection(state.library.continueItems);
+  if (continueSection) wrap.append(continueSection);
+  if (!state.user) {
+    wrap.append(el('section', { class: 'account-cta' },
+      el('div', {}, el('h3', {}, 'أنشئ حسابك مجانًا'),
+        el('p', {}, 'حتى تجد المانغا التي بدأت قراءتها وتكملها، وتعرف ما أنهيته وما تفضّله.')),
+      el('button', { class: 'btn btn-primary', type: 'button', onclick: () => openAuthModal('register') },
+        'إنشاء حساب')));
+  }
+  const popular = renderHomeSection('الأكثر شعبية', home.popular, { rank: true, note: 'حسب مشاهدات المصدر' });
+  if (popular) wrap.append(popular);
+  const latest = renderHomeSection('أحدث التحديثات', home.latest, { note: 'فصول جديدة' });
+  if (latest) wrap.append(latest);
+  if ((home.genres || []).length) {
+    wrap.append(el('section', { class: 'home-section' },
+      el('div', { class: 'section-head' }, el('h2', { class: 'section-title' }, 'تصفح حسب التصنيف')),
+      el('div', { class: 'genre-chips' }, home.genres.map((g) =>
+        el('button', { class: 'genre-chip', type: 'button',
+          onclick: () => { state.search.q = g; doSearch(g); } }, g)))));
+  }
+  const favs = renderHomeSection('مفضلتي', home.favorites);
+  if (favs) wrap.append(favs);
+  if (home.source_error && !(home.popular || []).length) {
+    wrap.append(el('div', { class: 'error-box warn' }, icon('alert'),
+      el('div', {}, 'تعذّر جلب أقسام المصدر حاليًا، مكتبتك بالأسفل تعمل كالمعتاد.')));
+  }
+  return wrap;
+}
+
 function renderLibraryRegion() {
   const region = document.getElementById('library-region');
   if (!region) return;
@@ -728,6 +951,7 @@ function renderLibraryRegion() {
     region.append(renderSearchSection());
     return;
   }
+  region.append(renderHomeSections());
   region.append(renderLibrarySection());
 }
 
@@ -813,6 +1037,7 @@ function renderSearchCard(item) {
 }
 
 async function addManga(item) {
+  if (!requireLogin('سجّل الدخول أولًا لإضافة المانغا إلى مكتبتك.')) return;
   if (state.search.adding[item.id]) return;
   state.search.adding[item.id] = true;
   renderLibraryRegion();
@@ -822,7 +1047,7 @@ async function addManga(item) {
     const added = detail.sync_result && detail.sync_result.added;
     toast(added ? `أُضيفت «${displayTitle(detail)}» مع ${added} فصلًا إلى مكتبتك.` : `أُضيفت «${displayTitle(detail)}» إلى المكتبة.`, 'success');
     delete state.search.adding[item.id];
-    loadLibrary();
+    state.home = null; loadHome(); loadLibrary();
   } catch (e) {
     delete state.search.adding[item.id];
     toast(e.message, 'error');
@@ -869,6 +1094,9 @@ function libraryVisibleItems(items) {
     if (filter === 'translating') return (item.translating_count || 0) > 0;
     if (filter === 'failed') return (item.failed_count || 0) > 0;
     if (filter === 'unread') return (item.chapters_read || 0) < (item.chapters_count || 0);
+    if (filter === 'favorite') return Boolean(item.favorite);
+    if (filter === 'history') return Boolean(item.last_read) || (item.chapters_read || 0) > 0;
+    if (['reading', 'completed', 'plan_to_read'].includes(filter)) return item.user_status === filter;
     return true;
   });
   const sort = state.library.sortBy || 'recent';
@@ -979,7 +1207,9 @@ function renderLibrarySection() {
   if (!items.length) {
     section.append(el('div', { class: 'empty' },
       el('div', { class: 'empty-art' }, 'ح'),
-      el('h3', {}, 'مكتبتك فارغة بعد'),
+      el('h3', {}, state.user ? 'مكتبتك فارغة بعد' : 'سجّل الدخول لترى مكتبتك'),
+      state.user ? null : el('button', { class: 'btn btn-primary', type: 'button',
+        onclick: () => openAuthModal('login') }, 'تسجيل الدخول / إنشاء حساب'),
       el('p', {}, 'ابحث في الأعلى عن مانغا وأضفها، وسنتولى نحن متابعة الفصول الجديدة وترجمتها إلى العربية تلقائيًا.')
     ));
     return section;
@@ -1033,6 +1263,11 @@ function renderLibrarySection() {
   ].map(([val, label]) => el('option', { value: val, selected: state.library.sortBy === val }, label)));
   const filters = [
     ['all', 'الكل'],
+    ['reading', 'أقرأها الآن'],
+    ['completed', 'أنهيتها'],
+    ['plan_to_read', 'أخطط لقراءتها'],
+    ['favorite', 'المفضلة'],
+    ['history', 'سجل القراءة'],
     ['unread', 'غير مقروءة'],
     ['new', 'بها جديد'],
     ['translating', 'قيد الترجمة'],
@@ -1058,7 +1293,7 @@ function openManga(id) {
 }
 
 async function removeManga(item) {
-  const ok = window.confirm(`إزالة «${displayTitle(item)}» من المكتبة؟\nستُحذف الفصول المحمّلة والترجمات المخزنة لها.`);
+  const ok = window.confirm(`إزالة «${displayTitle(item)}» من مكتبتك؟\nيبقى تقدم قراءتك محفوظًا في حسابك.`);
   if (!ok) return;
   try {
     await api('/library/' + encodeURIComponent(item.id), { method: 'DELETE' });
@@ -1313,6 +1548,28 @@ function buildDetailView(d) {
     autoSwitch.disabled = false;
   });
 
+  const statusSelect = el('select', { class: 'library-sort status-select', 'aria-label': 'حالة القراءة',
+    onchange: async (e) => {
+      if (!requireLogin()) { e.target.value = d.user_status || 'reading'; return; }
+      try {
+        const fresh = await api('/library/' + encodeURIComponent(d.id),
+          { method: 'PATCH', body: { status: e.target.value } });
+        state.detail = { ...state.detail, ...fresh };
+        toast('حُفظت حالة القراءة في حسابك.', 'success');
+      } catch (err) { toast(err.message, 'error'); }
+    } },
+    Object.entries(USER_STATUS).map(([val, label]) =>
+      el('option', { value: val, selected: (d.user_status || 'reading') === val }, label)));
+  const favBtn = el('button', { class: 'btn btn-ghost btn-sm' + (d.favorite ? ' fav-on' : ''), type: 'button',
+    onclick: async () => {
+      if (!requireLogin()) return;
+      try {
+        const fresh = await api('/library/' + encodeURIComponent(d.id),
+          { method: 'PATCH', body: { favorite: !d.favorite } });
+        state.detail = { ...state.detail, ...fresh };
+        drawDetail();
+      } catch (err) { toast(err.message, 'error'); }
+    } }, d.favorite ? '★ في المفضلة' : '☆ أضف للمفضلة');
   const syncBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => syncNow(syncBtn) }, icon('sync'), 'مزامنة الآن');
   const delBtn = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', onclick: () => removeFromDetail(d) }, icon('trash'), 'إزالة');
   const untranslated = Number(d.stats.untranslated) || 0;
@@ -1360,6 +1617,7 @@ function buildDetailView(d) {
           d.stats.translating > 0 ? el('span', { class: 'stat' }, el('b', {}, String(d.stats.translating)), 'قيد الترجمة') : null
         ),
         el('div', { class: 'detail-actions' },
+          statusSelect, favBtn,
           syncBtn,
           isArabicSource ? null : bulkBtn,
           moreBtn,
@@ -2716,6 +2974,7 @@ function queueProgressSave(reader) {
 }
 
 async function saveReaderProgress(reader) {
+  if (!state.user) return; // guests read freely; progress needs an account
   const body = pendingProgressBody(reader);
   try {
     await api(`/chapters/${reader.ch.id}/progress`, { method: 'POST', body });
@@ -2726,13 +2985,14 @@ async function saveReaderProgress(reader) {
 }
 
 function flushReaderProgress(reader) {
+  if (!state.user) return;
   clearTimeout(reader.saveTimer);
   reader.saveTimer = null;
   const body = pendingProgressBody(reader);
   try {
     fetch(`${API}/chapters/${reader.ch.id}/progress`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + getToken() },
       body: JSON.stringify(body),
       keepalive: true,
     }).catch(() => {});
@@ -3223,6 +3483,8 @@ function renderSettingsModal(s) {
    -------------------------------------------------------------------------- */
 
 document.getElementById('nav-settings').addEventListener('click', openSettings);
+document.getElementById('nav-account')?.addEventListener('click', () => openAuthModal(state.user ? 'login' : 'login'));
+loadMe();
 document.getElementById('nav-notifications')?.addEventListener('click', openNotifications);
 
 // ---- notifications polling (server-side events + native/browser push) ----

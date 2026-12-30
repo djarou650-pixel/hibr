@@ -155,6 +155,59 @@ class Notification(Base):
     read = Column(Boolean, default=False, nullable=False)
 
 
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    username = Column(String(40), nullable=False, unique=True, index=True)
+    password_hash = Column(Text, nullable=False)  # pbkdf2 record, never plaintext
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    last_login_at = Column(DateTime, nullable=True)
+
+
+class UserSession(Base):
+    """Bearer session; only the SHA-256 hash of the token is stored."""
+
+    __tablename__ = "user_sessions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    token_hash = Column(String(64), nullable=False, unique=True, index=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+
+
+class UserManga(Base):
+    """One reader's library entry for a (shared, cached) manga row."""
+
+    __tablename__ = "user_manga"
+    __table_args__ = (UniqueConstraint("user_id", "manga_id", name="uq_user_manga"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    manga_id = Column(String, ForeignKey("manga.id", ondelete="CASCADE"), nullable=False, index=True)
+    # reading | completed | plan_to_read
+    status = Column(String(20), nullable=False, default="reading", server_default="reading")
+    favorite = Column(Boolean, default=False, nullable=False)
+    added_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, nullable=False)
+
+
+class UserProgress(Base):
+    """Per-account chapter progress (the Chapter.read/last_page columns are legacy)."""
+
+    __tablename__ = "user_progress"
+    __table_args__ = (UniqueConstraint("user_id", "chapter_id", name="uq_user_progress"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    chapter_id = Column(Integer, ForeignKey("chapters.id", ondelete="CASCADE"), nullable=False, index=True)
+    manga_id = Column(String, nullable=False, index=True)
+    read = Column(Boolean, default=False, nullable=False)
+    last_page = Column(Integer, default=0, nullable=False)
+    last_read_at = Column(DateTime, nullable=True)
+
+
 class Blob(Base):
     """File mirror kept in the database so covers/pages survive ephemeral hosts (e.g. Render)."""
 

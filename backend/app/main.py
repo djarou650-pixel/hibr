@@ -26,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from . import asq, blobstore, models, pipeline
+from . import asq, auth, blobstore, models, pipeline
 from .config import BASE_DIR, COVERS_DIR, DB_PATH, DEFAULT_FONT_KEY, available_fonts, ensure_dirs
 from .database import IS_SQLITE, Base, engine, run_migrations, session_scope
 
@@ -66,7 +66,7 @@ app.add_middleware(
 # Optional access PIN (HIBR_ACCESS_PIN) — protects the remote server / library
 # ---------------------------------------------------------------------------
 
-_PIN_EXEMPT = {"/api/health", "/api/cron/poll"}
+_PIN_EXEMPT = {"/api/health", "/api/cron/poll", "/api/auth/register", "/api/auth/login"}
 
 
 @app.middleware("http")
@@ -83,6 +83,12 @@ async def _pin_guard(request: Request, call_next):
     supplied = request.headers.get("x-hibr-pin") or request.query_params.get("pin") or ""
     if supplied and hmac.compare_digest(supplied.strip(), pin):
         return await call_next(request)
+    # A signed-in account also satisfies the PIN guard.
+    bearer = request.headers.get("authorization", "")
+    if bearer.lower().startswith("bearer "):
+        with session_scope() as _s:
+            if auth.user_for_token(_s, bearer[7:]) is not None:
+                return await call_next(request)
     return JSONResponse(
         status_code=401,
         content={"detail": "أدخل رمز الدخول للمتابعة", "pin_required": True},
@@ -114,6 +120,60 @@ def _parse_library_input(raw: str) -> str | None:
 
 def _iso(dt: datetime | None) -> str | None:
     return dt.isoformat() + "Z" if dt else None
+
+
+def _bearer_token(request: Request | None) -> str | None:
+    if request is None:
+        return None
+    header = request.headers.get("authorization", "")
+    return header[7:].strip() if header.lower().startswith("bearer ") else None
+
+
+def _current_user(session, request: Request | None) -> models.User | None:
+    return auth.user_for_token(session, _bearer_token(request))
+
+
+def _require_user(session, request: Request | None) -> models.User:
+    user = _current_user(session, request)
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="سجّل الدخول أولًا لحفظ مكتبتك وتقدم القراءة",
+        )
+    return user
+
+
+def _user_entry(session, user_id: int, manga_id: str) -> models.UserManga | None:
+    return session.scalar(
+        select(models.UserManga).where(
+            models.UserManga.user_id == user_id, models.UserManga.manga_id == manga_id
+        )
+    )
+
+
+def _ensure_user_entry(session, user_id: int, manga_id: str, status: str = "reading") -> models.UserManga:
+    entry = _user_entry(session, user_id, manga_id)
+    if entry is None:
+        entry = models.UserManga(user_id=user_id, manga_id=manga_id, status=status)
+        session.add(entry)
+        session.flush()
+    return entry
+
+
+def _progress_map(session, user_id: int | None, chapter_ids: list[int]) -> dict[int, models.UserProgress]:
+    if not user_id or not chapter_ids:
+        return {}
+    rows = session.scalars(
+        select(models.UserProgress).where(
+            models.UserProgress.user_id == user_id,
+            models.UserProgress.chapter_id.in_(chapter_ids),
+        )
+    )
+    return {r.chapter_id: r for r in rows}
+
+
+def _serialize_user(user: models.User) -> dict:
+    return {"id": user.id, "username": user.username, "created_at": _iso(user.created_at)}
 
 
 def _parse_tags(raw: str | None) -> list[str]:
@@ -156,7 +216,11 @@ def _latest_job_map(session, chapter_ids: list[int]) -> dict[int, models.Job]:
 
 
 def _serialize_chapter(
-    ch: models.Chapter, job: models.Job | None = None, downloaded: bool | None = None
+    ch: models.Chapter,
+    job: models.Job | None = None,
+    downloaded: bool | None = None,
+    progress: models.UserProgress | None = None,
+    has_user: bool = False,
 ) -> dict:
     data = {
         "id": ch.id,
@@ -169,9 +233,10 @@ def _serialize_chapter(
         "is_translated": ch.is_translated,
         "pages_count": ch.pages_count,
         "is_new": ch.is_new,
-        "read": ch.read,
-        "last_page": ch.last_page,
-        "last_read_at": _iso(ch.last_read_at),
+        # With an account, progress is per-user; guests see a clean slate.
+        "read": bool(progress.read) if progress else (False if has_user else ch.read),
+        "last_page": int(progress.last_page) if progress else (0 if has_user else ch.last_page),
+        "last_read_at": _iso(progress.last_read_at) if progress else (None if has_user else _iso(ch.last_read_at)),
         "error": ch.error,
         "publish_at": _iso(ch.publish_at),
         "group_name": ch.group_name,
@@ -201,7 +266,7 @@ def _serialize_manga_brief(manga: models.Manga) -> dict:
     }
 
 
-def _manga_detail(manga_id: str) -> dict:
+def _manga_detail(manga_id: str, request: Request | None = None) -> dict:
     with session_scope() as s:
         manga = s.get(models.Manga, manga_id)
         if manga is None or pipeline._manga_source(manga) != "asq":
@@ -209,15 +274,22 @@ def _manga_detail(manga_id: str) -> dict:
         chapters = list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga_id)))
         chapters = pipeline.sort_chapters(chapters)
         jobs = _latest_job_map(s, [c.id for c in chapters])
+        user = _current_user(s, request)
+        progress = _progress_map(s, user.id if user else None, [c.id for c in chapters])
+        entry = _user_entry(s, user.id, manga_id) if user else None
         chapter_list = []
         for c in reversed(chapters):
             downloaded = pipeline.chapter_has_offline(c.id)
-            chapter_list.append(_serialize_chapter(c, jobs.get(c.id), downloaded=downloaded))
+            chapter_list.append(
+                _serialize_chapter(c, jobs.get(c.id), downloaded=downloaded,
+                                   progress=progress.get(c.id), has_user=user is not None)
+            )
         total = len(chapters)
         new_count = sum(1 for c in chapters if c.is_new)
         translating = sum(1 for c in chapters if c.status in ("queued", "translating"))
         translated = sum(1 for c in chapters if c.is_translated)
-        unread = sum(1 for c in chapters if not c.read)
+        read_ids = {cid for cid, pr in progress.items() if pr.read} if user else {c.id for c in chapters if c.read}
+        unread = sum(1 for c in chapters if c.id not in read_ids)
         data = _serialize_manga_brief(manga)
         data.update(
             {
@@ -239,6 +311,10 @@ def _manga_detail(manga_id: str) -> dict:
                     ),
                 },
                 "chapters": chapter_list,
+                "in_library": entry is not None,
+                "user_status": entry.status if entry else None,
+                "favorite": bool(entry.favorite) if entry else False,
+                "chapters_read": len(read_ids),
             }
         )
         return data
@@ -262,7 +338,7 @@ def _asq_page_count(chapter_id: int, asq_url: str) -> int:
     return len(urls)
 
 
-def _chapter_detail(chapter_id: int) -> dict:
+def _chapter_detail(chapter_id: int, request: Request | None = None) -> dict:
     with session_scope() as s:
         ch = s.get(models.Chapter, chapter_id)
         if ch is None:
@@ -275,7 +351,10 @@ def _chapter_detail(chapter_id: int) -> dict:
         prev_id = siblings[idx - 1].id if idx is not None and idx > 0 else None
         next_id = siblings[idx + 1].id if idx is not None and idx < len(siblings) - 1 else None
         jobs = _latest_job_map(s, [ch.id])
-        data = _serialize_chapter(ch, jobs.get(ch.id), downloaded=pipeline.chapter_has_offline(ch.id))
+        user = _current_user(s, request)
+        progress = _progress_map(s, user.id if user else None, [ch.id])
+        data = _serialize_chapter(ch, jobs.get(ch.id), downloaded=pipeline.chapter_has_offline(ch.id),
+                                  progress=progress.get(ch.id), has_user=user is not None)
         pages_count = ch.pages_count or 0
         if not pages_count:
             pages_count = len(
@@ -315,6 +394,11 @@ def _chapter_detail(chapter_id: int) -> dict:
 # Request bodies
 # ---------------------------------------------------------------------------
 
+class AuthBody(BaseModel):
+    username: str
+    password: str
+
+
 class AddLibraryBody(BaseModel):
     manga_id: str
     auto_translate: Optional[bool] = None
@@ -338,6 +422,8 @@ class LlmTestBody(BaseModel):
 
 class UpdateMangaBody(BaseModel):
     auto_translate: Optional[bool] = None
+    status: Optional[str] = None  # reading | completed | plan_to_read
+    favorite: Optional[bool] = None
 
 
 class ProgressBody(BaseModel):
@@ -392,15 +478,68 @@ def health() -> dict:
     return {"ok": True, "app": "hibr", "mode": "arabic-lite", "source": "asq"}
 
 
+
+# ---------------------------------------------------------------------------
+# Accounts
+# ---------------------------------------------------------------------------
+
+@app.post("/api/auth/register")
+def auth_register(body: AuthBody) -> dict:
+    try:
+        username = auth.validate_username(body.username)
+        password = auth.validate_password(body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with session_scope() as s:
+        exists = s.scalar(select(models.User).where(models.User.username == username))
+        if exists is not None:
+            raise HTTPException(status_code=409, detail="اسم المستخدم مستخدم بالفعل، جرّب اسمًا آخر")
+        first_user = s.scalar(select(models.User.id)) is None
+        user = models.User(username=username, password_hash=auth.hash_password(password))
+        s.add(user)
+        s.flush()
+        claimed = auth.claim_legacy_library(s, user) if first_user else 0
+        token = auth.create_session(s, user)
+        return {"token": token, "user": _serialize_user(user), "claimed_legacy": claimed}
+
+
+@app.post("/api/auth/login")
+def auth_login(body: AuthBody) -> dict:
+    with session_scope() as s:
+        user = s.scalar(select(models.User).where(models.User.username == (body.username or "").strip()))
+        if user is None or not auth.verify_password(body.password or "", user.password_hash):
+            raise HTTPException(status_code=401, detail="اسم المستخدم أو كلمة المرور غير صحيحة")
+        token = auth.create_session(s, user)
+        return {"token": token, "user": _serialize_user(user)}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(request: Request) -> dict:
+    with session_scope() as s:
+        auth.revoke_token(s, _bearer_token(request))
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+def auth_me(request: Request) -> dict:
+    with session_scope() as s:
+        user = _current_user(s, request)
+        return {"user": _serialize_user(user) if user else None}
+
+
 @app.get("/api/search")
-def search(q: str = Query(default="", max_length=120), source: str = Query(default="asq")) -> dict:
+def search(request: Request, q: str = Query(default="", max_length=120), source: str = Query(default="asq")) -> dict:
     """Arabic source only (the `source` parameter is kept for old clients)."""
     try:
         results = asq.search(q.strip(), limit=20) if q.strip() else asq.browse(limit=20)
     except asq.AsqError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     with session_scope() as s:
-        ids = set(s.scalars(select(models.Manga.id)))
+        user = _current_user(s, request)
+        ids = (
+            set(s.scalars(select(models.UserManga.manga_id).where(models.UserManga.user_id == user.id)))
+            if user else set()
+        )
     for item in results:
         item["in_library"] = item["id"] in ids
         item["source"] = "asq"
@@ -409,7 +548,10 @@ def search(q: str = Query(default="", max_length=120), source: str = Query(defau
 
 
 @app.post("/api/library")
-def add_library(body: AddLibraryBody) -> dict:
+def add_library(body: AddLibraryBody, request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        user_id = user.id
     manga_id = _parse_library_input(body.manga_id)
     if not manga_id:
         raise HTTPException(status_code=400, detail="ابحث عن العمل في المصدر العربي أو الصق رابطه")
@@ -417,14 +559,18 @@ def add_library(body: AddLibraryBody) -> dict:
         result = pipeline.add_to_library(manga_id, auto_translate=False)
     except asq.AsqError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    detail = _manga_detail(manga_id)
+    with session_scope() as s:
+        _ensure_user_entry(s, user_id, manga_id)
+    detail = _manga_detail(manga_id, request)
     detail["sync_result"] = result
     return detail
 
 
 @app.post("/api/library/import")
-def import_library(body: ImportBody) -> dict:
+def import_library(body: ImportBody, request: Request) -> dict:
     """Add several Arabic manga at once from ids, slugs or URLs."""
+    with session_scope() as s:
+        user_id = _require_user(s, request).id
     raw_items = [str(x).strip() for x in body.items if str(x).strip()][:50]
     if not raw_items:
         raise HTTPException(status_code=400, detail="ألصق رابطًا واحدًا على الأقل")
@@ -439,6 +585,8 @@ def import_library(body: ImportBody) -> dict:
         with session_scope() as s:
             exists = s.get(models.Manga, mid) is not None
         if exists:
+            with session_scope() as s:
+                _ensure_user_entry(s, user_id, mid)
             existing += 1
             results.append({"input": raw, "id": mid, "title": _manga_title(mid), "status": "exists"})
             continue
@@ -453,6 +601,8 @@ def import_library(body: ImportBody) -> dict:
                 {"input": raw, "id": mid, "status": "error", "error": pipeline.friendly_error(exc)[:300]}
             )
             continue
+        with session_scope() as s:
+            _ensure_user_entry(s, user_id, mid)
         imported += 1
         results.append(
             {
@@ -475,132 +625,179 @@ def _manga_title(manga_id: str) -> str:
         return manga.title_ar or manga.title or manga_id
 
 
+def _library_payload(session, user: models.User | None) -> dict:
+    """Per-account library + continue-reading (guests get empty lists)."""
+    if user is None:
+        return {"items": [], "continue": [], "user": None}
+    entries = {
+        e.manga_id: e
+        for e in session.scalars(select(models.UserManga).where(models.UserManga.user_id == user.id))
+    }
+    mangas = [
+        m for m in session.scalars(select(models.Manga).order_by(models.Manga.added_at.desc()))
+        if m.id in entries and pipeline._manga_source(m) == "asq"
+    ]
+    items, continue_items = [], []
+    for manga in mangas:
+        entry = entries[manga.id]
+        chapters = pipeline.sort_chapters(
+            list(session.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga.id)))
+        )
+        progress = _progress_map(session, user.id, [c.id for c in chapters])
+        jobs = _latest_job_map(session, [c.id for c in chapters if c.status in ("queued", "translating")])
+        latest = chapters[-1] if chapters else None
+        read_count = sum(1 for pr in progress.values() if pr.read)
+        last = max(
+            ((c, progress[c.id]) for c in chapters if c.id in progress and progress[c.id].last_read_at),
+            key=lambda pair: pair[1].last_read_at, default=None,
+        )
+        data = _serialize_manga_brief(manga)
+        data.update({
+            "in_library": True,
+            "user_status": entry.status,
+            "favorite": bool(entry.favorite),
+            "chapters_count": len(chapters),
+            "chapters_read": read_count,
+            "new_count": sum(1 for c in chapters if c.is_new),
+            "translating_count": sum(1 for c in chapters if c.status in ("queued", "translating")),
+            "failed_count": sum(1 for c in chapters if c.status == "failed"),
+            "translating": next(
+                ({"chapter_id": c.id, "number": c.number, "status": c.status,
+                  "progress": (jobs[c.id].progress if c.id in jobs else 0)}
+                 for c in reversed(chapters) if c.status in ("queued", "translating")), None),
+            "last_read": {
+                "chapter_id": last[0].id, "number": last[0].number,
+                "last_page": last[1].last_page, "pages_count": last[0].pages_count,
+                "read": bool(last[1].read), "last_read_at": _iso(last[1].last_read_at),
+            } if last else None,
+            "latest_chapter": {
+                "id": latest.id, "number": latest.number, "status": latest.status,
+                "is_new": latest.is_new,
+                "read": bool(progress[latest.id].read) if latest.id in progress else False,
+            } if latest else None,
+        })
+        items.append(data)
+        if last is not None:
+            ch, pr = last
+            continue_items.append({
+                "manga_id": manga.id, "manga_title": manga.title,
+                "manga_title_ar": manga.title_ar, "cover_url": data.get("cover_url"),
+                "chapter_id": ch.id, "number": ch.number, "last_page": pr.last_page,
+                "pages_count": ch.pages_count, "read": bool(pr.read),
+                "last_read_at": _iso(pr.last_read_at),
+                "total_chapters": len(chapters), "chapters_read": read_count,
+            })
+    continue_items.sort(key=lambda x: x.get("last_read_at") or "", reverse=True)
+    return {"items": items, "continue": continue_items[:12], "user": _serialize_user(user)}
+
+
 @app.get("/api/library")
-def list_library() -> dict:
+def list_library(request: Request) -> dict:
     with session_scope() as s:
-        mangas = [m for m in s.scalars(select(models.Manga).order_by(models.Manga.added_at.desc())) if pipeline._manga_source(m) == "asq"]
-        items = []
-        continue_items = []
-        for manga in mangas:
-            chapters = list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga.id)))
-            chapters = pipeline.sort_chapters(chapters)
-            jobs = _latest_job_map(s, [c.id for c in chapters if c.status in ("queued", "translating")])
-            latest = chapters[-1] if chapters else None
-            last_read = max(
-                (c for c in chapters if c.last_read_at is not None),
-                key=lambda c: c.last_read_at,
-                default=None,
-            )
-            data = _serialize_manga_brief(manga)
-            data.update(
-                {
-                    "chapters_count": len(chapters),
-                    "chapters_read": sum(1 for c in chapters if c.read),
-                    "new_count": sum(1 for c in chapters if c.is_new),
-                    "translating_count": sum(1 for c in chapters if c.status in ("queued", "translating")),
-                    "failed_count": sum(1 for c in chapters if c.status == "failed"),
-                    "translating": next(
-                        (
-                            {
-                                "chapter_id": c.id,
-                                "number": c.number,
-                                "status": c.status,
-                                "progress": (jobs[c.id].progress if c.id in jobs else 0),
-                            }
-                            for c in reversed(chapters)
-                            if c.status in ("queued", "translating")
-                        ),
-                        None,
-                    ),
-                    "last_read": {
-                        "chapter_id": last_read.id,
-                        "number": last_read.number,
-                        "last_page": last_read.last_page,
-                        "pages_count": last_read.pages_count,
-                        "read": last_read.read,
-                        "last_read_at": _iso(last_read.last_read_at),
-                    }
-                    if last_read
-                    else None,
-                    "latest_chapter": {
-                        "id": latest.id,
-                        "number": latest.number,
-                        "status": latest.status,
-                        "is_new": latest.is_new,
-                        "read": latest.read,
-                    }
-                    if latest
-                    else None,
-                }
-            )
-            items.append(data)
-            if last_read is not None:
-                continue_items.append(
-                    {
-                        "manga_id": manga.id,
-                        "manga_title": manga.title,
-                        "manga_title_ar": manga.title_ar,
-                        "cover_url": data.get("cover_url"),
-                        "chapter_id": last_read.id,
-                        "number": last_read.number,
-                        "last_page": last_read.last_page,
-                        "pages_count": last_read.pages_count,
-                        "read": last_read.read,
-                        "last_read_at": _iso(last_read.last_read_at),
-                        "total_chapters": len(chapters),
-                        "chapters_read": data["chapters_read"],
-                    }
-                )
-        continue_items.sort(key=lambda x: x.get("last_read_at") or "", reverse=True)
-    return {"items": items, "continue": continue_items[:6]}
+        return _library_payload(s, _current_user(s, request))
+
+
+@app.get("/api/me/history")
+def my_history(request: Request) -> dict:
+    """Manga this account started/read, newest activity first."""
+    with session_scope() as s:
+        user = _require_user(s, request)
+        payload = _library_payload(s, user)
+        history = [i for i in payload["items"] if i.get("last_read") or i.get("chapters_read")]
+        history.sort(key=lambda i: (i.get("last_read") or {}).get("last_read_at") or "", reverse=True)
+        return {"items": history, "continue": payload["continue"], "user": payload["user"]}
+
+
+_GENRE_CHIPS = ["أكشن", "مغامرات", "كوميديا", "دراما", "فانتازيا", "رومانسية", "رعب", "خيال علمي", "شونين", "سينين", "غموض", "رياضة"]
+
+
+def _home_items(raw: list[dict], library_ids: set) -> list[dict]:
+    out = []
+    for item in raw:
+        item = dict(item)
+        item["in_library"] = item["id"] in library_ids
+        item["source"] = "asq"
+        item["cover_url"] = f"/api/covers/{item['id']}" if item.get("cover_remote") else None
+        out.append(item)
+    return out
+
+
+@app.get("/api/home")
+def home(request: Request) -> dict:
+    """One fast call for the professional home: featured/popular/latest + mine."""
+    with session_scope() as s:
+        user = _current_user(s, request)
+        library = _library_payload(s, user)
+        library_ids = {i["id"] for i in library["items"]}
+        genres = []
+        for item in library["items"]:
+            for tag in item.get("tags") or []:
+                if tag not in genres:
+                    genres.append(tag)
+    popular, latest, source_error = [], [], None
+    try:
+        popular = _home_items(asq.browse_ordered("views", limit=18), library_ids)
+    except asq.AsqError as exc:
+        source_error = str(exc)
+    try:
+        latest = _home_items(asq.browse_ordered("latest", limit=18), library_ids)
+    except asq.AsqError as exc:
+        source_error = source_error or str(exc)
+    if not popular:
+        popular = latest
+    favorites = [i for i in library["items"] if i.get("favorite")]
+    return {
+        "user": library["user"],
+        "featured": popular[:5],
+        "popular": popular,
+        "latest": latest,
+        "continue": library["continue"],
+        "library": library["items"][:18],
+        "favorites": favorites[:18],
+        "genres": (genres + [g for g in _GENRE_CHIPS if g not in genres])[:14],
+        "source_error": source_error,
+    }
 
 
 @app.get("/api/library/{manga_id}")
-def get_library_manga(manga_id: str) -> dict:
-    return _manga_detail(manga_id)
+def get_library_manga(manga_id: str, request: Request) -> dict:
+    return _manga_detail(manga_id, request)
 
 
 @app.patch("/api/library/{manga_id}")
-def patch_library_manga(manga_id: str, body: UpdateMangaBody) -> dict:
+def patch_library_manga(manga_id: str, body: UpdateMangaBody, request: Request) -> dict:
     with session_scope() as s:
+        user = _require_user(s, request)
         manga = s.get(models.Manga, manga_id)
         if manga is None:
             raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة")
         if body.auto_translate is not None:
             manga.auto_translate = body.auto_translate
-    return _manga_detail(manga_id)
+        if body.status is not None or body.favorite is not None:
+            entry = _ensure_user_entry(s, user.id, manga_id)
+            if body.status is not None:
+                if body.status not in ("reading", "completed", "plan_to_read"):
+                    raise HTTPException(status_code=400, detail="حالة غير صالحة")
+                entry.status = body.status
+            if body.favorite is not None:
+                entry.favorite = bool(body.favorite)
+            entry.updated_at = models.utcnow()
+    return _manga_detail(manga_id, request)
 
 
 @app.delete("/api/library/{manga_id}")
-def delete_library_manga(manga_id: str) -> dict:
+def delete_library_manga(manga_id: str, request: Request) -> dict:
     with session_scope() as s:
-        manga = s.get(models.Manga, manga_id)
-        if manga is None:
-            raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة")
-        chapter_ids = list(s.scalars(select(models.Chapter.id).where(models.Chapter.manga_id == manga_id)))
-        cover_name = manga.cover_file
-        s.delete(manga)
-    # Remove files on disk (best effort, after DB commit).
-    import shutil
-
-    for cid in chapter_ids:
-        shutil.rmtree(pipeline.CHAPTERS_DIR / str(cid), ignore_errors=True)
-        blobstore.delete_prefix(f"chapters/{cid}")
-    for name in {cover_name, pipeline.cover_cache_name(manga_id), f"{manga_id}.jpg"}:
-        if not name:
-            continue
-        cover = COVERS_DIR / name
-        if cover.exists():
-            try:
-                cover.unlink()
-            except OSError:
-                pass
-        blobstore.delete_prefix(f"covers/{name}")
+        user = _require_user(s, request)
+        entry = _user_entry(s, user.id, manga_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة في مكتبتك")
+        s.delete(entry)
     return {"ok": True}
 
 
 @app.post("/api/library/{manga_id}/sync")
-def sync_library_manga(manga_id: str) -> dict:
+def sync_library_manga(manga_id: str, request: Request) -> dict:
     try:
         result = pipeline.sync_manga(manga_id, initial=False)
     except ValueError as exc:
@@ -612,20 +809,20 @@ def sync_library_manga(manga_id: str) -> dict:
                 manga.last_error = str(exc)[:500]
                 manga.last_checked_at = models.utcnow()
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    detail = _manga_detail(manga_id)
+    detail = _manga_detail(manga_id, request)
     detail["sync_result"] = result
     return detail
 
 
 @app.post("/api/library/{manga_id}/more")
-def more_library_manga(manga_id: str, body: MoreBody) -> dict:
+def more_library_manga(manga_id: str, body: MoreBody, request: Request) -> dict:
     try:
         result = pipeline.import_more_chapters(manga_id, body.count)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة") from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
-    detail = _manga_detail(manga_id)
+    detail = _manga_detail(manga_id, request)
     detail["sync_result"] = result
     return detail
 
@@ -691,8 +888,8 @@ def put_glossary(manga_id: str, body: GlossaryBody) -> dict:
 
 
 @app.get("/api/chapters/{chapter_id}")
-def get_chapter(chapter_id: int) -> dict:
-    return _chapter_detail(chapter_id)
+def get_chapter(chapter_id: int, request: Request) -> dict:
+    return _chapter_detail(chapter_id, request)
 
 
 @app.post("/api/chapters/{chapter_id}/translate")
@@ -801,18 +998,27 @@ def put_page_layout(chapter_id: int, index: int, body: LayoutBody) -> dict:
 
 
 @app.post("/api/chapters/{chapter_id}/progress")
-def update_progress(chapter_id: int, body: ProgressBody) -> dict:
+def update_progress(chapter_id: int, body: ProgressBody, request: Request) -> dict:
     with session_scope() as s:
+        user = _require_user(s, request)
         ch = s.get(models.Chapter, chapter_id)
         if ch is None:
             raise HTTPException(status_code=404, detail="الفصل غير موجود")
-        ch.last_page = max(0, int(body.last_page))
-        ch.last_read_at = models.utcnow()
+        pr = s.scalar(select(models.UserProgress).where(
+            models.UserProgress.user_id == user.id,
+            models.UserProgress.chapter_id == chapter_id))
+        if pr is None:
+            pr = models.UserProgress(user_id=user.id, chapter_id=chapter_id, manga_id=ch.manga_id)
+            s.add(pr)
+        pr.last_page = max(0, int(body.last_page))
+        pr.last_read_at = models.utcnow()
         if body.read is not None:
-            ch.read = bool(body.read)
-            if ch.read:
+            pr.read = bool(body.read)
+            if pr.read:
                 ch.is_new = False
-        return _serialize_chapter(ch)
+        _ensure_user_entry(s, user.id, ch.manga_id)  # started reading => in my library
+        s.flush()
+        return _serialize_chapter(ch, progress=pr, has_user=True)
 
 
 @app.get("/api/chapters/{chapter_id}/pages/{index}")

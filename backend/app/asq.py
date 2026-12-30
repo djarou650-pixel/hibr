@@ -483,15 +483,30 @@ def search(query: str, limit: int = 20) -> list[dict]:
 
 
 def browse(limit: int = 20) -> list[dict]:
-    cached = _cache_get(f"browse:{limit}", 300)
+    return browse_ordered("latest", limit)
+
+
+# Madara (the WordPress theme 3asq runs) sorts its /manga/ listing with
+# ?m_orderby=<key>. Unknown keys simply fall back to the default listing,
+# so a theme change degrades to "latest" instead of breaking the home page.
+_ORDER_KEYS = {"latest", "views", "trending", "rating", "alphabet", "new-manga"}
+
+
+def browse_ordered(order: str = "latest", limit: int = 20) -> list[dict]:
+    order = order if order in _ORDER_KEYS else "latest"
+    cached = _cache_get(f"browse:{order}:{limit}", 600)
     if cached is not None:
         return [dict(x) for x in cached]
+    url = f"{BASE_URL}/manga/" if order == "latest" else f"{BASE_URL}/manga/?m_orderby={order}"
     try:
-        page = _get(f"{BASE_URL}/manga/").text
+        page = _get(url).text
     except AsqError:
+        if order != "latest":
+            return browse_ordered("latest", limit)
         page = _get(f"{BASE_URL}/").text
     items = parse_browse(page, limit=limit)
-    _cache_put(f"browse:{limit}", items)
+    if items:
+        _cache_put(f"browse:{order}:{limit}", items)
     return [dict(x) for x in items]
 
 
@@ -630,6 +645,7 @@ __all__ = [
     "BASE_URL",
     "PREFIX",
     "browse",
+    "browse_ordered",
     "clean_title",
     "download_chapter_images",
     "download_file",
