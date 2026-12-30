@@ -11,15 +11,12 @@ DATABASE_URL = os.getenv("HIBR_DATABASE_URL", f"sqlite:///{DB_PATH.as_posix()}")
 COVERS_DIR = DATA_DIR / "covers"
 CHAPTERS_DIR = DATA_DIR / "chapters"
 
-MANGADEX_API = "https://api.mangadex.org"
-MANGADEX_UPLOADS = "https://uploads.mangadex.org"
-USER_AGENT = "MangaFlow/1.0 (local personal manga reader)"
-MANGADEX_LANGS = ["ar", "en", "ja"]
+USER_AGENT = "Hibr/2.0 (personal Arabic manga reader)"
 
 INITIAL_CHAPTER_LIMIT = int(os.getenv("HIBR_INITIAL_CHAPTER_LIMIT", "30"))
 POLL_INTERVAL_MINUTES = int(os.getenv("HIBR_POLL_INTERVAL_MINUTES", "20"))
 POLL_PAGE_LIMIT = int(os.getenv("HIBR_POLL_PAGE_LIMIT", "100"))
-REQUEST_TIMEOUT = float(os.getenv("HIBR_REQUEST_TIMEOUT", "30"))
+REQUEST_TIMEOUT = float(os.getenv("HIBR_REQUEST_TIMEOUT", "15"))
 DISABLE_WORKER = os.getenv("HIBR_DISABLE_WORKER", "0") == "1"
 
 # Open-source fonts bundled with the project so Arabic typesetting also works on

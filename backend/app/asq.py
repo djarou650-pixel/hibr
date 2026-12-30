@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -42,6 +43,35 @@ _STATUS_MAP = {
 
 class AsqError(RuntimeError):
     pass
+
+
+# --- lightweight in-memory cache + one pooled HTTP client -------------------
+# Chapter lists / page URLs / covers change rarely; caching them is what makes
+# opening a chapter feel instant instead of re-scraping the site every time.
+_cache: dict[str, tuple[float, object]] = {}
+_cache_lock = threading.Lock()
+_shared_client: httpx.Client | None = None
+_shared_lock = threading.Lock()
+
+
+def _cache_get(key: str, ttl: float):
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and (time.time() - hit[0]) < ttl:
+            return hit[1]
+    return None
+
+
+def _cache_put(key: str, value) -> None:
+    with _cache_lock:
+        if len(_cache) > 512:
+            _cache.clear()
+        _cache[key] = (time.time(), value)
+
+
+def clear_cache() -> None:
+    with _cache_lock:
+        _cache.clear()
 
 
 def is_asq_id(value: str | None) -> bool:
@@ -83,11 +113,26 @@ def _headers(referer: str | None = None, ajax: bool = False) -> dict[str, str]:
 
 
 def _client(referer: str | None = None, ajax: bool = False) -> httpx.Client:
-    return httpx.Client(
-        timeout=REQUEST_TIMEOUT,
-        headers=_headers(referer, ajax),
-        follow_redirects=True,
-    )
+    """One pooled client for the whole process (keep-alive = much faster)."""
+    global _shared_client
+    with _shared_lock:
+        if _shared_client is None or _shared_client.is_closed:
+            _shared_client = httpx.Client(
+                timeout=REQUEST_TIMEOUT,
+                headers=_headers(),
+                follow_redirects=True,
+                limits=httpx.Limits(max_connections=12, max_keepalive_connections=8),
+            )
+    return _shared_client
+
+
+def _request_headers(referer: str | None = None, ajax: bool = False) -> dict[str, str]:
+    headers = {}
+    if referer:
+        headers["Referer"] = referer
+    if ajax:
+        headers["X-Requested-With"] = "XMLHttpRequest"
+    return headers
 
 
 def _text(fragment: str) -> str:
@@ -148,7 +193,7 @@ def parse_search(payload: dict | list, limit: int = 12) -> list[dict]:
                 "title": title,
                 "title_ar": None,
                 "description": "",
-                "cover_remote": f"{BASE_URL}/manga/{slug}/",
+                "cover_remote": str(item.get("image") or item.get("thumb") or item.get("cover") or f"{BASE_URL}/manga/{slug}/"),
                 "cover_url": f"/api/covers/{mid}",
                 "year": None,
                 "status": None,
@@ -176,8 +221,14 @@ def parse_browse(page: str, limit: int = 12) -> list[dict]:
         if slug in seen or slug in ("page", "feed", "genre", "tag"):
             continue
         label = _text(m.group(3))
+        img_m = re.search(r"<img\b[^>]*>", m.group(3), flags=re.I)
+        cover = None
+        if img_m:
+            cover = _attr(img_m.group(0), "data-src") or _attr(img_m.group(0), "src")
+            if cover and cover.startswith("data:"):
+                cover = None
         if not label:
-            continue
+            label = slug.replace("-", " ")
         seen.add(slug)
         mid = PREFIX + slug
         out.append(
@@ -186,7 +237,7 @@ def parse_browse(page: str, limit: int = 12) -> list[dict]:
                 "title": label,
                 "title_ar": None,
                 "description": "",
-                "cover_remote": f"{BASE_URL}/manga/{slug}/",
+                "cover_remote": cover or f"{BASE_URL}/manga/{slug}/",
                 "cover_url": f"/api/covers/{mid}",
                 "year": None,
                 "status": None,
@@ -394,8 +445,7 @@ def parse_chapter_images(page: str) -> list[str]:
 
 def _get(url: str, *, referer: str | None = None, timeout: float | None = None) -> httpx.Response:
     try:
-        with _client(referer=referer) as client:
-            resp = client.get(url, timeout=timeout or REQUEST_TIMEOUT)
+        resp = _client().get(url, headers=_request_headers(referer), timeout=timeout or REQUEST_TIMEOUT)
     except Exception as exc:  # noqa: BLE001
         raise AsqError(f"تعذّر الاتصال بموقع العاشق: {exc}") from exc
     if resp.status_code != 200:
@@ -403,16 +453,19 @@ def _get(url: str, *, referer: str | None = None, timeout: float | None = None) 
     return resp
 
 
-def search(query: str, limit: int = 12) -> list[dict]:
+def search(query: str, limit: int = 20) -> list[dict]:
     q = (query or "").strip()
     if not q:
         return browse(limit)
+    cached = _cache_get(f"search:{q.lower()}:{limit}", 300)
+    if cached is not None:
+        return [dict(x) for x in cached]
     try:
-        with _client(referer=BASE_URL + "/", ajax=True) as client:
-            resp = client.post(
-                f"{BASE_URL}/wp-admin/admin-ajax.php",
-                data={"action": "wp-manga-search-manga", "title": q},
-            )
+        resp = _client().post(
+            f"{BASE_URL}/wp-admin/admin-ajax.php",
+            data={"action": "wp-manga-search-manga", "title": q},
+            headers=_request_headers(BASE_URL + "/", ajax=True),
+        )
     except Exception as exc:  # noqa: BLE001
         raise AsqError(f"تعذّر الاتصال بموقع العاشق: {exc}") from exc
     if resp.status_code != 200:
@@ -425,50 +478,73 @@ def search(query: str, limit: int = 12) -> list[dict]:
     if not items and not (isinstance(payload, dict) and payload.get("success") is True):
         # Site sometimes answers with an error object instead of JSON.
         raise AsqError("تعذّر البحث في مصدر العاشق حاليًا")
-    return items
+    _cache_put(f"search:{q.lower()}:{limit}", items)
+    return [dict(x) for x in items]
 
 
-def browse(limit: int = 12) -> list[dict]:
+def browse(limit: int = 20) -> list[dict]:
+    cached = _cache_get(f"browse:{limit}", 300)
+    if cached is not None:
+        return [dict(x) for x in cached]
     try:
         page = _get(f"{BASE_URL}/manga/").text
     except AsqError:
         page = _get(f"{BASE_URL}/").text
-    return parse_browse(page, limit=limit)
+    items = parse_browse(page, limit=limit)
+    _cache_put(f"browse:{limit}", items)
+    return [dict(x) for x in items]
 
 
 def get_manga(manga_id: str) -> dict:
     slug = slug_of(manga_id)
+    cached = _cache_get(f"manga:{slug}", 900)
+    if cached is not None:
+        return dict(cached)
     page = _get(f"{BASE_URL}/manga/{quote(slug)}/").text
     info = parse_manga_page(page, slug)
     info["id"] = PREFIX + slug
     info["slug"] = slug
-    return info
+    _cache_put(f"manga:{slug}", info)
+    return dict(info)
 
 
 def get_chapters(manga_id: str) -> list[dict]:
     slug = slug_of(manga_id)
+    cached = _cache_get(f"chapters:{slug}", 180)
+    if cached is not None:
+        return [dict(x) for x in cached]
     referer = f"{BASE_URL}/manga/{quote(slug)}/"
     try:
-        with _client(referer=referer, ajax=True) as client:
-            resp = client.post(f"{BASE_URL}/manga/{quote(slug)}/ajax/chapters/?t=1", data={})
+        resp = _client().post(
+            f"{BASE_URL}/manga/{quote(slug)}/ajax/chapters/?t=1",
+            data={},
+            headers=_request_headers(referer, ajax=True),
+        )
     except Exception as exc:  # noqa: BLE001
         raise AsqError(f"تعذّر الاتصال بموقع العاشق: {exc}") from exc
     if resp.status_code != 200:
         raise AsqError(f"موقع العاشق رد بخطأ HTTP {resp.status_code}")
-    return parse_chapters(resp.text, slug)
+    items = parse_chapters(resp.text, slug)
+    if items:
+        _cache_put(f"chapters:{slug}", items)
+    return [dict(x) for x in items]
 
 
 def get_chapter_pages(chapter_url: str) -> list[str]:
     if not chapter_url or not chapter_url.startswith(("http://", "https://")):
         raise AsqError("رابط الفصل غير صالح")
+    cached = _cache_get(f"pages:{chapter_url}", 1800)
+    if cached is not None:
+        return list(cached)
     page = _get(chapter_url, referer=BASE_URL + "/").text
     urls = parse_chapter_images(page)
     if not urls:
         raise AsqError("لم نعثر على صفحات هذا الفصل في موقع العاشق")
-    return urls
+    _cache_put(f"pages:{chapter_url}", urls)
+    return list(urls)
 
 
-def download_file(url: str, dest: Path, referer: str | None = None, retries: int = 3) -> None:
+def download_file(url: str, dest: Path, referer: str | None = None, retries: int = 2) -> None:
     """Download an image (cover/page) with retries; rejects HTML error pages."""
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -476,15 +552,14 @@ def download_file(url: str, dest: Path, referer: str | None = None, retries: int
     last_error: Exception | None = None
     for attempt in range(retries):
         try:
-            with _client(referer=referer or BASE_URL + "/") as client:
-                with client.stream("GET", url) as resp:
+            with _client().stream("GET", url, headers=_request_headers(referer or BASE_URL + "/")) as resp:
                     if resp.status_code != 200:
                         raise AsqError(f"فشل تحميل الصورة من العاشق (HTTP {resp.status_code})")
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "text/html" in ctype:
                         raise AsqError("أعاد العاشق صفحة ويب بدل الصورة")
                     with open(tmp, "wb") as fh:
-                        for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                        for chunk in resp.iter_bytes(chunk_size=128 * 1024):
                             if chunk:
                                 fh.write(chunk)
             if tmp.stat().st_size < 200:
@@ -514,7 +589,7 @@ def fetch_cover(remote_url: str | None, dest: Path) -> bool:
         return False
 
 
-def download_chapter_images(urls: list[str], dest_dir: Path, chapter_url: str, workers: int = 4) -> list[tuple[str, str]]:
+def download_chapter_images(urls: list[str], dest_dir: Path, chapter_url: str, workers: int = 6) -> list[tuple[str, str]]:
     """Download every page image into dest_dir and return [(relative_name, ext), ...]."""
     dest_dir = Path(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)

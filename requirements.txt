@@ -1,18 +1,10 @@
-# Hibr backend dependencies (Python 3.11+)
+# Hibr Arabic-lite backend dependencies (Python 3.11+)
+# Chapters arrive already translated into Arabic, so the heavy OCR /
+# machine-translation stack (opencv, onnxruntime, argostranslate, ...) is gone.
 fastapi>=0.110
 uvicorn[standard]>=0.29
 SQLAlchemy>=2.0
 httpx>=0.27
-pillow>=10
-numpy>=1.26
-opencv-python>=4.9
-onnxruntime>=1.17
-rapidocr-onnxruntime>=1.2.3
-arabic-reshaper>=3.0
-python-bidi>=0.4.2
 pydantic>=2.6
-pydantic-settings>=2.2
 python-multipart>=0.0.9
-argostranslate>=1.9
-sentencepiece>=0.2
 psycopg[binary]>=3.1

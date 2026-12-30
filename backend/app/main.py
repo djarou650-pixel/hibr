@@ -1,4 +1,4 @@
-"""FastAPI application for Hibr — personal auto-translating manga library."""
+"""FastAPI application for Hibr — light Arabic-only manga library."""
 from __future__ import annotations
 
 import hmac
@@ -20,13 +20,13 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from . import asq, blobstore, mangadex as md
-from . import models, pipeline, translator
+from . import asq, blobstore, models, pipeline
 from .config import BASE_DIR, COVERS_DIR, DB_PATH, DEFAULT_FONT_KEY, available_fonts, ensure_dirs
 from .database import IS_SQLITE, Base, engine, run_migrations, session_scope
 
@@ -52,7 +52,8 @@ async def lifespan(_app: FastAPI):
         pipeline.stop_background()
 
 
-app = FastAPI(title="Hibr", description="مكتبة مانغا شخصية بترجمة عربية تلقائية", lifespan=lifespan)
+app = FastAPI(title="Hibr", description="مكتبة مانغا عربية خفيفة", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -93,33 +94,22 @@ async def _pin_guard(request: Request, call_next):
 # Helpers
 # ---------------------------------------------------------------------------
 
-_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-_ASQ_ID_RE = re.compile(r"^asq:[A-Za-z0-9][A-Za-z0-9._-]{0,199}$")
-_MD_URL_RE = re.compile(r"mangadex\.org/(?:title|manga)/([0-9a-fA-F-]{36})")
-_ASQ_URL_RE = re.compile(r"/manga/([^/?#\s]+)")
+_ASQ_ID_RE = re.compile(r"^asq:[^\s/?#&]{1,200}$")
 
 
 def _is_valid_manga_id(value: str) -> bool:
-    return bool(_UUID_RE.match(value) or _ASQ_ID_RE.match(value))
+    return bool(_ASQ_ID_RE.match(value or ""))
 
 
 def _parse_library_input(raw: str) -> str | None:
-    """Turn a MangaDex/3asq URL or id into the canonical storage id."""
+    """Turn an Arabic-source URL, id or slug into the canonical storage id."""
     text = str(raw or "").strip()
-    if not text:
+    if not text or "mangadex" in text.lower():
         return None
-    m = _MD_URL_RE.search(text)
-    if m:
-        text = m.group(1)
-    elif "3asq." in text or text.startswith("asq:"):
-        try:
-            return asq.PREFIX + asq.slug_of(text)
-        except asq.AsqError:
-            return None
-    text = text.strip("/").split("?")[0].split("#")[0].split("/")[-1]
-    if _UUID_RE.match(text) or _ASQ_ID_RE.match(text):
-        return text
-    return None
+    try:
+        return asq.PREFIX + asq.slug_of(text)
+    except asq.AsqError:
+        return None
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -214,8 +204,8 @@ def _serialize_manga_brief(manga: models.Manga) -> dict:
 def _manga_detail(manga_id: str) -> dict:
     with session_scope() as s:
         manga = s.get(models.Manga, manga_id)
-        if manga is None:
-            raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة")
+        if manga is None or pipeline._manga_source(manga) != "asq":
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة العربية")
         chapters = list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga_id)))
         chapters = pipeline.sort_chapters(chapters)
         jobs = _latest_job_map(s, [c.id for c in chapters])
@@ -399,46 +389,32 @@ class AutostartBody(BaseModel):
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"ok": True, "app": "hibr"}
+    return {"ok": True, "app": "hibr", "mode": "arabic-lite", "source": "asq"}
 
 
 @app.get("/api/search")
-def search(q: str = Query(default="", max_length=120), source: str = Query(default="mangadex")) -> dict:
-    src = (source or "mangadex").strip().lower()
-    if src in ("asq", "3asq", "ar", "arabic"):
-        try:
-            results = asq.search(q.strip()) if q.strip() else asq.browse(limit=20)
-        except asq.AsqError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-    else:
-        src = "mangadex"
-        try:
-            results = md.search_manga(q.strip() or None, limit=20)
-        except md.MangaDexError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+def search(q: str = Query(default="", max_length=120), source: str = Query(default="asq")) -> dict:
+    """Arabic source only (the `source` parameter is kept for old clients)."""
+    try:
+        results = asq.search(q.strip(), limit=20) if q.strip() else asq.browse(limit=20)
+    except asq.AsqError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     with session_scope() as s:
         ids = set(s.scalars(select(models.Manga.id)))
     for item in results:
         item["in_library"] = item["id"] in ids
-        item["source"] = item.get("source") or src
-        # Covers are proxied and cached locally: the sources reject browser
-        # hot-linking, so even not-yet-added manga go through /api/covers.
+        item["source"] = "asq"
         item["cover_url"] = f"/api/covers/{item['id']}" if item.get("cover_remote") else None
-    return {"results": results, "source": src}
+    return {"results": results, "source": "asq"}
 
 
 @app.post("/api/library")
 def add_library(body: AddLibraryBody) -> dict:
-    manga_id = body.manga_id.strip()
-    if body.source and body.source.strip().lower() == "asq" and not asq.is_asq_id(manga_id):
-        try:
-            manga_id = asq.PREFIX + asq.slug_of(manga_id)
-        except asq.AsqError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    manga_id = _parse_library_input(body.manga_id)
+    if not manga_id:
+        raise HTTPException(status_code=400, detail="ابحث عن العمل في المصدر العربي أو الصق رابطه")
     try:
-        result = pipeline.add_to_library(manga_id, body.auto_translate)
-    except md.MangaDexError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        result = pipeline.add_to_library(manga_id, auto_translate=False)
     except asq.AsqError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     detail = _manga_detail(manga_id)
@@ -448,7 +424,7 @@ def add_library(body: AddLibraryBody) -> dict:
 
 @app.post("/api/library/import")
 def import_library(body: ImportBody) -> dict:
-    """Add several manga at once from MangaDex/3asq ids or URLs."""
+    """Add several Arabic manga at once from ids, slugs or URLs."""
     raw_items = [str(x).strip() for x in body.items if str(x).strip()][:50]
     if not raw_items:
         raise HTTPException(status_code=400, detail="ألصق رابطًا واحدًا على الأقل")
@@ -468,7 +444,7 @@ def import_library(body: ImportBody) -> dict:
             continue
         try:
             res = pipeline.add_to_library(mid)
-        except (md.MangaDexError, asq.AsqError) as exc:
+        except asq.AsqError as exc:
             results.append({"input": raw, "id": mid, "status": "error", "error": str(exc)[:300]})
             continue
         except Exception as exc:  # noqa: BLE001
@@ -502,7 +478,7 @@ def _manga_title(manga_id: str) -> str:
 @app.get("/api/library")
 def list_library() -> dict:
     with session_scope() as s:
-        mangas = list(s.scalars(select(models.Manga).order_by(models.Manga.added_at.desc())))
+        mangas = [m for m in s.scalars(select(models.Manga).order_by(models.Manga.added_at.desc())) if pipeline._manga_source(m) == "asq"]
         items = []
         continue_items = []
         for manga in mangas:
@@ -629,7 +605,7 @@ def sync_library_manga(manga_id: str) -> dict:
         result = pipeline.sync_manga(manga_id, initial=False)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except (md.MangaDexError, asq.AsqError) as exc:
+    except asq.AsqError as exc:
         with session_scope() as s:
             manga = s.get(models.Manga, manga_id)
             if manga is not None:
@@ -647,8 +623,6 @@ def more_library_manga(manga_id: str, body: MoreBody) -> dict:
         result = pipeline.import_more_chapters(manga_id, body.count)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة") from exc
-    except md.MangaDexError as exc:
-        raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
     detail = _manga_detail(manga_id)
@@ -848,10 +822,10 @@ def get_chapter_page(chapter_id: int, index: int, src: str | None = None):
         path, mime, is_ar = pipeline.page_file_for_serving(chapter_id, index, prefer_original=(src == "orig"))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="الصفحة غير موجودة") from exc
-    except md.MangaDexError as exc:
+    except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
-    # Pages can be re-rendered by the bubble editor, so never cache them long-term.
-    headers = {"Cache-Control": "no-cache"}
+    # Arabic pages never change: let the browser/Android WebView cache them.
+    headers = {"Cache-Control": "private, max-age=604800, immutable"}
     return FileResponse(path, media_type=mime, headers=headers)
 
 
@@ -879,8 +853,6 @@ def get_cover(manga_id: str):
         try:
             if is_asq:
                 cover_remote = asq.get_manga(manga_id).get("cover_remote")
-            else:
-                cover_remote = md.get_manga(manga_id).get("cover_remote")
         except Exception:  # noqa: BLE001
             cover_remote = None
     if path is None and is_asq and cover_remote and not str(cover_remote).startswith("http"):
@@ -891,10 +863,7 @@ def get_cover(manga_id: str):
             cover_remote = None
     if path is None and cover_remote:
         try:
-            if is_asq:
-                asq.fetch_cover(cover_remote, cache_path)
-            else:
-                md.fetch_cover(manga_id, cover_remote, cache_path)
+            asq.fetch_cover(cover_remote, cache_path)
             if cache_path.exists() and cache_path.stat().st_size > 0:
                 blobstore.sync_file(cache_path)
             if in_library and cache_path.exists():
@@ -918,7 +887,7 @@ def get_settings() -> dict:
         poll = float(pipeline.POLL_INTERVAL_MINUTES)
     llm = pipeline.llm_config()
     return {
-        "auto_translate_new": pipeline.default_auto_translate(),
+        "auto_translate_new": False,
         "poll_minutes": poll,
         "translation_provider": pipeline.translation_provider(),
         "arabic_font": pipeline.arabic_font_key(),
@@ -934,7 +903,6 @@ def get_settings() -> dict:
         "cron_configured": bool(os.getenv("HIBR_CRON_TOKEN", "").strip()),
         "pin_required": bool(os.getenv("HIBR_ACCESS_PIN", "").strip()),
         "sources": [
-            {"key": "mangadex", "label": "MangaDex (رسمي، متعدد اللغات)"},
             {"key": "asq", "label": "العاشق 3asq (ترجمات عربية)"},
         ],
     }
@@ -991,7 +959,8 @@ def llm_test(body: LlmTestBody) -> dict:
     if not cfg["base_url"] or not cfg["model"]:
         raise HTTPException(status_code=400, detail="أدخل عنوان الخدمة واسم النموذج أولًا")
     try:
-        out = translator._llm_batch(["Good morning!"], "en", "ar", config=cfg)
+        from . import translator as _tr
+        out = _tr._llm_batch(["Good morning!"], "en", "ar", config=cfg)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
     return {"ok": True, "sample": (out[0] if out else "")[:200]}

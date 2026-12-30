@@ -35,8 +35,8 @@ class Manga(Base):
     status = Column(String, nullable=True)
     tags = Column(Text, nullable=True)  # JSON array
     original_language = Column(String, nullable=True)
-    source = Column(String, nullable=False, default="mangadex", server_default="mangadex")
-    auto_translate = Column(Boolean, default=True, nullable=False)
+    source = Column(String, nullable=False, default="asq", server_default="asq")
+    auto_translate = Column(Boolean, default=False, nullable=False)
     added_at = Column(DateTime, default=utcnow, nullable=False)
     watch_started_at = Column(DateTime, default=utcnow, nullable=False)
     last_checked_at = Column(DateTime, nullable=True)
@@ -57,7 +57,7 @@ class Chapter(Base):
     number_key = Column(String, nullable=False)
     title = Column(String, nullable=True)
     volume = Column(String, nullable=True)
-    language = Column(String, nullable=False, default="en")
+    language = Column(String, nullable=False, default="ar")
     is_translated = Column(Boolean, default=False, nullable=False)
     status = Column(String, nullable=False, default="available")
     # available | queued | translating | ready | failed

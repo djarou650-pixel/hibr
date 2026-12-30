@@ -805,7 +805,7 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(chapter.status, "queued")
 
     def test_friendly_error_messages(self):
-        self.assertIn("MangaPlus", pipeline.friendly_error("MangaDex at-home HTTP 404"))
+        self.assertIn("429", pipeline.friendly_error("HTTP 429"))
         self.assertIn("429", pipeline.friendly_error("MangaDex HTTP 429"))
         self.assertIn("الاتصال", pipeline.friendly_error(RuntimeError("connection timed out")))
         self.assertIn("الترجمة", pipeline.friendly_error("all providers failed"))
@@ -1011,7 +1011,7 @@ class ApiTests(unittest.TestCase):
         self.assertIsInstance(data["blob_persistence"], bool)
         self.assertIsInstance(data["cron_configured"], bool)
         self.assertIsInstance(data["pin_required"], bool)
-        self.assertEqual({s["key"] for s in data["sources"]}, {"mangadex", "asq"})
+        self.assertEqual({s["key"] for s in data["sources"]}, {"asq"})
 
     def test_search_asq_source(self):
         fake = {
@@ -1071,12 +1071,12 @@ class ApiTests(unittest.TestCase):
 
     def test_import_library_batch(self):
         def fake_add(manga_id, auto_translate=None):
-            add_manga(manga_id, title="Imported " + manga_id.split(":")[-1], source="asq" if manga_id.startswith("asq:") else "mangadex")
+            add_manga(manga_id, title="Imported " + manga_id.split(":")[-1], source="asq")
             return {"added": 3, "queued": 1, "upgraded": 0, "chapter_ids": [], "initial": True}
 
         items = [
             "https://3asq.online/manga/one-piece/",
-            "https://mangadex.org/title/" + MANGA_B,
+            "https://3asq.online/manga/naruto/",
             "not a link",
             "asq:one-piece",
         ]
@@ -1089,7 +1089,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual([x["status"] for x in body["results"]], ["imported", "imported", "error", "exists"])
         self.assertEqual(body["results"][0]["id"], "asq:one-piece")
         self.assertEqual(body["results"][0]["added"], 3)
-        self.assertEqual(body["results"][1]["id"], MANGA_B)
+        self.assertEqual(body["results"][1]["id"], "asq:naruto")
         self.assertEqual(body["results"][2]["error"], "رابط أو معرّف غير صالح")
         self.assertEqual(body["results"][3]["title"], "Imported one-piece")
         self.assertEqual(m.call_count, 2)

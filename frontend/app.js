@@ -480,8 +480,8 @@ const state = {
   },
   search: {
     q: '',
-    source: localStorage.getItem('hibr.source') === 'asq' ? 'asq' : 'mangadex',
-    resultsSource: 'mangadex',
+    source: 'asq',
+    resultsSource: 'asq',
     loading: false,
     results: null,
     error: null,
@@ -547,12 +547,12 @@ function renderLibraryView() {
 }
 
 function renderHero() {
-  const source = state.search.source === 'asq' ? 'asq' : 'mangadex';
-  const isAsq = source === 'asq';
+  const source = 'asq';
+  const isAsq = true;
   const input = el('input', {
     type: 'search',
     id: 'search-input',
-    placeholder: isAsq ? 'ابحث عن مانغا مترجمة للعربية… (مثال: ون بيس)' : 'ابحث عن مانغا بالعنوان… (مثال: One Piece)',
+    placeholder: 'ابحث عن مانغا مترجمة للعربية… (مثال: ون بيس)',
     autocomplete: 'off',
     'aria-label': 'بحث عن مانغا',
     value: state.search.q || '',
@@ -565,22 +565,7 @@ function renderHero() {
     },
   });
   const searchBtn = el('button', { class: 'btn btn-primary btn-lg', type: 'button', 'aria-label': 'ابحث', onclick: () => doSearch(input.value) }, icon('search'), el('span', {}, 'ابحث'));
-  const sourceToggle = el('div', { class: 'source-toggle', role: 'tablist', 'aria-label': 'مصدر البحث' },
-    [
-      ['mangadex', 'MangaDex', 'المصدر الرسمي — فصول عربية وإنجليزية'],
-      ['asq', 'العاشق (عربي)', 'ترجمات عربية من موقع العاشق'],
-    ].map(([key, label, title]) => el('button', {
-      type: 'button',
-      role: 'tab',
-      class: 'source-tab' + (source === key ? ' active' : ''),
-      title,
-      'aria-selected': source === key ? 'true' : 'false',
-      onclick: () => setSearchSource(key),
-    }, label))
-  );
-  const quickWords = isAsq
-    ? ['ون بيس', 'هجوم العمالقة', 'قاتل الشياطين', 'ناروتو', 'بليتش']
-    : ['One Piece', 'Solo Leveling', 'Berserk', 'Jujutsu Kaisen', 'Fullmetal Alchemist'];
+  const quickWords = ['ون بيس', 'هجوم العمالقة', 'قاتل الشياطين', 'ناروتو', 'بليتش'];
   const quick = quickWords.map((q) =>
     el('button', {
       class: 'quick-chip',
@@ -596,20 +581,19 @@ function renderHero() {
     'section',
     { class: 'hero' },
     el('div', { class: 'hero-eyebrow' }, 'قارئ مانغا عربي · يعمل محليًا'),
-    el('h1', { class: 'hero-title' }, 'مكتبتك من المانغا، ', el('em', {}, 'تُترجم إليك'), ' تلقائيًا.'),
-    el('p', { class: 'hero-sub' }, 'أضف أي مانغا من MangaDex أو من مصدر العاشق العربي واترك الباقي علينا: نراقب الفصول الجديدة، نترجم الحوار إلى العربية داخل الفقاعات، ونضعها جاهزة للقراءة.'),
-    sourceToggle,
+    el('h1', { class: 'hero-title' }, 'مانغا عربية، ', el('em', {}, 'خفيفة وسريعة'), '.'),
+    el('p', { class: 'hero-sub' }, 'ابحث عن مانغا مترجمة للعربية وأضفها لمكتبتك: نراقب الفصول الجديدة ونفتح الصفحات بسرعة، صفحة صفحة دون انتظار تحميل الفصل كاملًا.'),
     el('div', { class: 'searchbox' }, icon('search', 'search-ico'), input, searchBtn),
     el('div', { class: 'quick-row' }, el('span', {}, 'جرّب:'), quick),
     isAsq
-      ? el('p', { class: 'source-note' }, 'العاشق (3asq) موقع تجميع ترجمات عربية غير رسمي ولا علاقة له بـ MangaDex. المحتوى مملوك لأصحابه، وتُستخدم الروابط هنا للاستخدام الشخصي فقط؛ إن كنت في بلد لا يسمح بذلك فاكتفِ بـ MangaDex.')
+      ? el('p', { class: 'source-note' }, 'العاشق (3asq) موقع تجميع ترجمات عربية غير رسمي. المحتوى مملوك لأصحابه، وتُستخدم الروابط هنا للاستخدام الشخصي فقط.')
       : null,
     el('div', { class: 'hero-seal', 'aria-hidden': 'true' }, 'حِبْر')
   );
 }
 
 function setSearchSource(key) {
-  const next = key === 'asq' ? 'asq' : 'mangadex';
+  const next = 'asq';
   if (next === state.search.source) return;
   state.search.source = next;
   try { localStorage.setItem('hibr.source', next); } catch { /* */ }
@@ -629,7 +613,7 @@ function setSearchSource(key) {
 
 async function doSearch(q) {
   const seq = ++state.search.seq;
-  const source = state.search.source === 'asq' ? 'asq' : 'mangadex';
+  const source = 'asq';
   state.search.q = String(q || '').trim();
   state.search.resultsSource = source;
   state.search.loading = true;
@@ -778,7 +762,7 @@ function renderSearchSection() {
   const results = s.results || [];
   if (!results.length) {
     wrap.append(el('div', { class: 'empty' }, el('div', { class: 'empty-art' }, '؟'), el('h3', {}, 'لا توجد نتائج'),
-      el('p', {}, asqSearch ? 'جرّب اسم المانغا بالعربية أو بالإنجليزية، أو بدّل إلى MangaDex.' : 'جرّب كتابة جزء من العنوان أو الاسم بالإنجليزية.')));
+      el('p', {}, asqSearch ? 'جرّب اسم المانغا بالعربية أو بالإنجليزية.' : 'جرّب كتابة جزء من العنوان أو الاسم بالإنجليزية.')));
     return wrap;
   }
   const grid = el('div', { class: 'manga-grid' });
@@ -975,7 +959,7 @@ function renderLibrarySection() {
   const head = el('div', { class: 'section-head' },
     el('h2', { class: 'section-title' }, 'مكتبتك', items.length ? el('span', { class: 'section-count' }, `${items.length} عمل`) : null),
     el('div', { class: 'section-actions' },
-      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'إضافة عدة مانغا دفعة واحدة من روابط MangaDex أو العاشق', onclick: openImportModal }, icon('plus'), 'استيراد دفعة'),
+      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'إضافة عدة مانغا عربية دفعة واحدة من روابط العاشق', onclick: openImportModal }, icon('plus'), 'استيراد دفعة'),
       el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { state.library.items = state.library.items || []; loadLibrary(); } }, icon('sync'), 'تحديث')));
   section.append(head);
 
@@ -1093,7 +1077,7 @@ function openImportModal() {
     dir: 'ltr',
     rows: '7',
     spellcheck: 'false',
-    placeholder: 'https://mangadex.org/title/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx\nhttps://3asq.online/manga/one-piece/\nأو المعرّفات مباشرة: 6f1e…  /  asq:one-piece',
+    placeholder: 'https://3asq.online/manga/one-piece/\nأو المعرّف مباشرة: asq:one-piece',
     'aria-label': 'روابط المانغا للاستيراد',
   });
   const resultBox = el('div', { class: 'import-results hidden' });
@@ -1136,17 +1120,17 @@ function openImportModal() {
     el('div', { class: 'modal-head' },
       el('div', {},
         el('h2', { class: 'modal-title', id: 'import-title' }, 'استيراد دفعة من الروابط'),
-        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'الصق روابط MangaDex أو العاشق (أو معرّفاتها) — رابط واحد في كل سطر، حتى 50 رابطًا.')
+        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'الصق روابط العاشق (أو معرّفاتها) — رابط واحد في كل سطر، حتى 50 رابطًا.')
       ),
       el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
     ),
     el('div', { class: 'modal-body' },
       ta,
-      el('p', { class: 'modal-note', style: { marginTop: '8px' } }, 'تُجلب آخر الفصول لكل عمل وتُضاف إلى المكتبة. الفصول العربية تُقرأ مباشرة، والفصول الإنجليزية تُترجم تلقائيًا حسب إعداد «ترجمة الفصول الجديدة».'),
+      el('p', { class: 'modal-note', style: { marginTop: '8px' } }, 'تُجلب آخر الفصول العربية لكل عمل وتُضاف إلى المكتبة وتُقرأ مباشرة.'),
       resultBox
     ),
     el('div', { class: 'modal-foot' },
-      el('span', { class: 'modal-note' }, 'روابط MangaDex الرسمية تبدأ بـ mangadex.org/title/‏، وروابط العاشق تبدأ بـ 3asq.online/manga/‏.'),
+      el('span', { class: 'modal-note' }, 'روابط العاشق تبدأ بـ 3asq.online/manga/‏.'),
       startBtn
     )
   );
@@ -1344,7 +1328,7 @@ function buildDetailView(d) {
     type: 'button',
     title: isArabicSource
       ? 'جلب فصول أقدم من مصدر العاشق (العربية)'
-      : 'جلب فصول أقدم من خارج آخر 100 فصل على MangaDex (بلا ترجمة تلقائية)',
+      : 'جلب فصول أقدم',
     onclick: () => loadMoreChapters(d, moreBtn),
   }, icon('download'), 'جلب فصول أقدم');
   const glossaryBtn = el('button', {
@@ -1404,19 +1388,31 @@ function buildDetailView(d) {
       el('h3', {}, 'لا توجد فصول متاحة بعد'),
       el('p', {}, isArabicSource
         ? 'لم نعثر على فصول منشورة لهذا العمل في مصدر العاشق حتى الآن. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.'
-        : 'لم نجد فصولًا مترجمة إلى العربية أو الإنجليزية لهذا العمل على MangaDex. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.')
+        : 'لا توجد فصول عربية لهذا العمل بعد. اضغط «مزامنة الآن» لاحقًا.')
     ));
     return view;
   }
 
   const list = el('div', { class: 'chapter-list' });
-  for (const ch of chapters) list.append(buildChapterRow(ch, d));
+  let shownChapters = 0;
+  const renderChapterBatch = () => {
+    const next = chapters.slice(shownChapters, shownChapters + 60);
+    for (const ch of next) list.append(buildChapterRow(ch, d));
+    shownChapters += next.length;
+    if (shownChapters < chapters.length) {
+      const more = el('button', { class: 'btn btn-ghost', type: 'button', style: { margin: '14px auto', display: 'block' },
+        onclick: () => { more.remove(); renderChapterBatch(); } },
+        `عرض المزيد من الفصول (${chapters.length - shownChapters} متبقٍ)`);
+      list.append(more);
+    }
+  };
+  renderChapterBatch();
   view.append(list);
 
   view.append(el('p', { class: 'modal-note', style: { marginTop: '18px', textAlign: 'center' } },
     isArabicSource
       ? 'الفصول من مصدر العاشق (3asq) بترجمة عربية جاهزة كما نشرها فريق الترجمة الأصلي. تُجلب الصفحات عند فتح الفصل أول مرة ثم تُحفظ للقراءة دون اتصال.'
-      : 'تُجلب الفصول من MangaDex وتُترجم آليًا؛ الترجمة الآلية قد تخطئ في بعض الجمل. اضغط على أي فصل لقراءته.'));
+      : 'اضغط على أي فصل لقراءته.'));
   return view;
 }
 
@@ -1619,7 +1615,7 @@ async function loadMoreChapters(d, btn) {
     state.detail = res;
     const sr = res.sync_result || {};
     if (sr.added > 0) toast(`أُضيف ${sr.added} فصلًا أقدم إلى المكتبة (دون ترجمة تلقائية).`, 'success');
-    else toast('لا توجد فصول أقدم إضافية على MangaDex.', 'info');
+    else toast('لا توجد فصول أقدم إضافية.', 'info');
     drawDetail();
   } catch (e) {
     toast(e.message, 'error');
@@ -2253,7 +2249,7 @@ function loadPagedImage(reader, bust = '') {
     veil.classList.remove('hidden');
     veil.style.background = 'rgba(14,13,12,.92)';
     veil.replaceChildren(
-      el('div', { class: 'error-box', style: { maxWidth: '420px' } }, icon('alert'), el('div', {}, 'تعذّر تحميل هذه الصفحة. قد يكون الفصل غير متاح على MangaDex أو أن الاتصال متقطع.')),
+      el('div', { class: 'error-box', style: { maxWidth: '420px' } }, icon('alert'), el('div', {}, 'تعذّر تحميل هذه الصفحة. قد يكون الفصل غير متاح في المصدر أو أن الاتصال متقطع.')),
       el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { reader.retriedFor = null; loadPagedImage(reader, String(Date.now())); } }, icon('sync'), 'إعادة المحاولة')
     );
   };
@@ -2290,7 +2286,7 @@ function loadPagedImage(reader, bust = '') {
 
   // prefetch next pages
   const step = second != null ? 2 : 1;
-  for (let k = 1; k <= 2; k++) {
+  for (let k = 1; k <= 4; k++) {
     const next = index + k * step;
     if (next >= reader.pages) break;
     const key = `${reader.ch.is_translated ? 'ar' : 'orig'}:${next}`;

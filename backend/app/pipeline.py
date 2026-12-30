@@ -1,4 +1,9 @@
-"""Background pipeline: library sync, page download, translation jobs, watcher."""
+"""Arabic-only pipeline: library sync, fast on-demand pages, watcher.
+
+MangaDex and the heavy OCR/translation worker were removed: chapters arrive
+ already translated into Arabic, so the app stays light and pages are fetched
+ one at a time (with prefetch) instead of downloading a whole chapter first.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -15,14 +20,12 @@ from pathlib import Path
 import httpx
 from sqlalchemy import delete, func, select
 
-from . import asq, blobstore, glossary, mangadex as md
-from . import models, translator
+from . import asq, blobstore, glossary, models
 from .config import (
     CHAPTERS_DIR,
     COVERS_DIR,
     DEFAULT_FONT_KEY,
     INITIAL_CHAPTER_LIMIT,
-    MANGADEX_LANGS,
     POLL_INTERVAL_MINUTES,
     POLL_PAGE_LIMIT,
     REQUEST_TIMEOUT,
@@ -33,6 +36,13 @@ from .database import session_scope
 
 logger = logging.getLogger("hibr.pipeline")
 
+
+def _translator():
+    """Import the heavy OCR/translation stack only if a legacy job needs it."""
+    from . import translator
+
+    return translator
+
 _stop = threading.Event()
 _wake = threading.Event()
 _threads: dict[str, threading.Thread] = {}
@@ -42,7 +52,7 @@ _cancel_lock = threading.Lock()
 _cache_write_lock = threading.Lock()
 _builtin_defaults: dict[str, str] = {}
 _glossary_defaults_lock = threading.Lock()
-PAGE_WORKERS = 2
+PAGE_WORKERS = 4
 
 _at_home_lock = threading.Lock()
 _at_home_cache: dict[str, tuple[float, dict]] = {}
@@ -72,7 +82,8 @@ def set_setting(key: str, value: str) -> None:
 
 
 def default_auto_translate() -> bool:
-    return get_setting("auto_translate_new", "1") == "1"
+    # Arabic chapters arrive translated; nothing to auto-translate.
+    return False
 
 
 def translation_provider() -> str:
@@ -207,22 +218,18 @@ def _is_asq_manga_id(manga_id: str | None) -> bool:
 
 def _manga_source(manga) -> str:
     if manga is None:
-        return "mangadex"
-    return "asq" if (getattr(manga, "source", None) == "asq" or asq.is_asq_id(manga.id)) else "mangadex"
+        return "asq"
+    return "asq" if (getattr(manga, "source", None) == "asq" or asq.is_asq_id(manga.id)) else "legacy"
 
 
 def friendly_error(exc: Exception | str) -> str:
     """Turn raw pipeline exceptions into a clear Arabic explanation."""
     msg = str(exc) or exc.__class__.__name__
     low = msg.lower()
-    if "http 404" in low or "at-home" in low or "لم تُرجع mangadex" in msg or "external" in low:
-        return "هذا الفصل مستضاف على منصة خارجية (مثل MangaPlus) أو حُذف من MangaDex، لذا لا تتوفر صفحاته للتنزيل أو الترجمة."
     if "http 429" in low or "too many requests" in low:
-        return "رفض MangaDex الطلبات مؤقتًا (429)؛ أعد المحاولة بعد قليل."
+        return "المصدر رفض الطلبات مؤقتًا (429)؛ أعد المحاولة بعد قليل."
     if "challenge" in low:
-        return "طلب MangaDex تحققًا من المتصفح؛ أعد المحاولة بعد قليل."
-    if "http 5" in low and "mangadex" in low:
-        return "خادم MangaDex غير مستقر حاليًا؛ أعد المحاولة لاحقًا."
+        return "المصدر طلب تحققًا من المتصفح؛ أعد المحاولة بعد قليل."
     if "تعذر الاتصال" in msg or "timed out" in low or "timeout" in low or "connect" in low:
         return "تعذّر الاتصال بالإنترنت أو بالخادم؛ تحقق من الاتصال وأعد المحاولة."
     if "all providers" in low or "google translate failed" in low or "mymemory" in low or "argos" in low or "llm" in low:
@@ -324,7 +331,7 @@ def _fill_glossary_defaults(entries: list[dict], provider: str) -> None:
         return
     sources = [str(e["source"]).strip() for e in missing]
     try:
-        outs = translator.translate_texts(sources, source_lang="en", provider=provider)
+        outs = _translator().translate_texts(sources, source_lang="en", provider=provider)
     except Exception as exc:  # noqa: BLE001
         logger.warning("glossary default lookup failed: %s", exc)
         return
@@ -368,7 +375,7 @@ def replace_glossary(manga_id: str, items: list[dict]) -> list[dict]:
     if cleaned and provider != "llm":
         sources = [src for src, _ in cleaned.values()]
         try:
-            outs = translator.translate_texts(sources, source_lang="en", provider=provider)
+            outs = _translator().translate_texts(sources, source_lang="en", provider=provider)
             for (key, (src, _tgt)), out in zip(cleaned.items(), outs):
                 val = str(out or "").strip()
                 if val and val != src:
@@ -428,106 +435,101 @@ def chapter_dir(chapter_id: int) -> Path:
 # Pages
 # ---------------------------------------------------------------------------
 
-def _get_at_home(source_id: str, force: bool = False) -> dict:
-    with _at_home_lock:
-        cached = _at_home_cache.get(source_id)
-        if cached and not force and (time.time() - cached[0]) < 600:
-            return cached[1]
-    data = md.get_at_home(source_id)
-    with _at_home_lock:
-        _at_home_cache[source_id] = (time.time(), data)
-    return data
+_prefetching: set[tuple[int, int]] = set()
+_prefetch_lock = threading.Lock()
 
 
-def _download_one(url: str, dest: Path) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    headers = {"User-Agent": USER_AGENT}
-    with httpx.Client(timeout=60, headers=headers, follow_redirects=True) as client:
-        with client.stream("GET", url) as resp:
-            if resp.status_code != 200:
-                raise md.MangaDexError(f"HTTP {resp.status_code} while downloading page")
-            with open(tmp, "wb") as fh:
-                for chunk in resp.iter_bytes(chunk_size=64 * 1024):
-                    if chunk:
-                        fh.write(chunk)
-    # On Windows an antivirus/indexer can briefly hold the temp file; retry the rename.
-    for attempt in range(4):
+def _chapter_url(chapter) -> str:
+    url = chapter.source_base_url or chapter.source_id or ""
+    if str(url).startswith(("http://", "https://")):
+        return str(url)
+    parts = str(url).split(":")
+    if len(parts) == 3 and parts[0] == "asq" and parts[1] and parts[2]:
+        return f"{asq.BASE_URL}/manga/{parts[1]}/{parts[2]}/"
+    raise ValueError("رابط الفصل غير متوفر")
+
+
+def ensure_page(chapter_id: int, index: int) -> tuple[int, str]:
+    """Fetch ONE Arabic page on demand (cached on disk afterwards).
+
+    This is the speed fix: previously the first page waited for the whole
+    chapter to download. Now page 1 appears as soon as it arrives and the
+    next pages are prefetched in the background.
+    """
+    index = int(index)
+    if index < 0:
+        raise FileNotFoundError("page not found")
+    cdir = chapter_dir(chapter_id)
+    with session_scope() as s:
+        chapter = s.get(models.Chapter, chapter_id)
+        if chapter is None:
+            raise FileNotFoundError("chapter not found")
+        if not asq.is_asq_chapter(chapter.source_id, chapter.source_base_url):
+            raise ValueError("هذا الفصل من مصدر قديم لم يعد مدعومًا؛ أضف العمل من المصدر العربي")
+        url = _chapter_url(chapter)
+        row = s.scalar(select(models.Page).where(models.Page.chapter_id == chapter_id, models.Page.index == index))
+        if row is not None:
+            fp = cdir / row.filename
+            if not fp.exists():
+                blobstore.restore_file(fp)
+            if fp.exists() and fp.stat().st_size > 200:
+                return index, row.filename
+    urls = asq.get_chapter_pages(url)
+    if index >= len(urls):
+        raise FileNotFoundError("page not found")
+    from urllib.parse import urlparse as _up
+    ext = Path(_up(urls[index]).path).suffix.lower()
+    if ext not in ALLOWED_EXTS:
+        ext = ".jpg"
+    rel = f"orig/{index:03d}{ext}"
+    dest = cdir / rel
+    if not (dest.exists() and dest.stat().st_size > 200):
+        asq.download_file(urls[index], dest, referer=url)
+        blobstore.sync_file(dest)
+    with session_scope() as s:
+        chapter = s.get(models.Chapter, chapter_id)
+        if chapter is not None:
+            chapter.pages_count = len(urls)
+            chapter.error = None
+        row = s.scalar(select(models.Page).where(models.Page.chapter_id == chapter_id, models.Page.index == index))
+        if row is None:
+            s.add(models.Page(chapter_id=chapter_id, index=index, filename=rel))
+        else:
+            row.filename = rel
+            row.error = None
+    _prefetch_pages(chapter_id, index + 1, min(len(urls), index + 4))
+    return index, rel
+
+
+def _prefetch_pages(chapter_id: int, start: int, stop: int) -> None:
+    todo = []
+    with _prefetch_lock:
+        for i in range(start, stop):
+            key = (chapter_id, i)
+            if key not in _prefetching:
+                _prefetching.add(key)
+                todo.append(i)
+    if not todo:
+        return
+
+    def run() -> None:
         try:
-            tmp.replace(dest)
-            break
-        except PermissionError:
-            if attempt == 3:
-                raise
-            time.sleep(0.15 * (attempt + 1))
-    blobstore.sync_file(dest)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(lambda i: _prefetch_one(chapter_id, i), todo))
+        finally:
+            with _prefetch_lock:
+                for i in todo:
+                    _prefetching.discard((chapter_id, i))
+
+    threading.Thread(target=run, name=f"hibr-prefetch-{chapter_id}", daemon=True).start()
 
 
-def _download_pages(source_id: str, dest_dir: Path, force_refresh: bool = False) -> list[tuple[str, str]]:
-    """Download all original pages of a chapter. Returns [(filename, ext), ...]."""
-    home = _get_at_home(source_id, force=force_refresh)
-    files: list[str] = list(home.get("data") or [])
-    kind = "data"
-    if not files:
-        files = list(home.get("data_saver") or [])
-        kind = "data-saver"
-    base_url = home.get("base_url")
-    chapter_hash = home.get("hash")
-    if not (files and base_url and chapter_hash):
-        raise md.MangaDexError("لم تُرجع MangaDex صفحات هذا الفصل (قد يكون الفصل خارجيًا أو محذوفًا).")
-
-    orig_dir = dest_dir / "orig"
-    orig_dir.mkdir(parents=True, exist_ok=True)
-
-    # Clean old files with other extensions to avoid stale gallery.
-    expected: list[tuple[str, str]] = []
-    for idx, remote_name in enumerate(files):
-        ext = Path(remote_name).suffix.lower()
-        if ext not in ALLOWED_EXTS:
-            ext = ".jpg"
-        expected.append((f"orig/{idx:03d}{ext}", ext))
-    keep_names = {name for name, _ in expected}
-    for old in orig_dir.iterdir():
-        if old.is_file() and f"orig/{old.name}" not in keep_names:
-            try:
-                old.unlink()
-            except OSError:
-                pass
-
-    def fetch(item: tuple[int, str]) -> None:
-        idx, remote_name = item
-        rel, _ext = expected[idx]
-        dest = dest_dir / rel
-        if dest.exists() and dest.stat().st_size > 200:
-            return
-        url = f"{base_url}/{kind}/{chapter_hash}/{remote_name}"
-        _download_one(url, dest)
-
-    items = list(enumerate(files))
+def _prefetch_one(chapter_id: int, index: int) -> None:
     try:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(fetch, items))
-    except Exception as exc:  # noqa: BLE001
-        first_err = exc
-        logger.warning("page download failed for %s (%s); refreshing at-home URL", source_id, exc)
-        # URL may have expired: refresh once and retry failed pages.
-        home = _get_at_home(source_id, force=True)
-        files = list(home.get("data") or [])
-        kind = "data"
-        if not files:
-            files = list(home.get("data_saver") or [])
-            kind = "data-saver"
-        base_url, chapter_hash = home.get("base_url"), home.get("hash")
-        if not (files and base_url and chapter_hash) or len(files) != len(expected):
-            raise first_err
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            list(pool.map(fetch, items))
-
-    time.sleep(0.05)
-    for rel, _ext in expected:
-        if not (dest_dir / rel).exists():
-            raise md.MangaDexError("فشل تحميل إحدى صفحات الفصل.")
-    return [(name, ext) for name, ext in expected]
+        # ensure_page would schedule its own prefetch; that is harmless (deduped).
+        ensure_page(chapter_id, index)
+    except Exception:  # noqa: BLE001
+        logger.debug("prefetch failed chapter=%s page=%s", chapter_id, index, exc_info=True)
 
 
 def _page_files_available(cdir: Path, pages: list) -> bool:
@@ -584,43 +586,26 @@ def _ensure_asq_original_pages(chapter_id: int, chapter_url: str, cdir: Path) ->
 
 
 def ensure_original_pages(chapter_id: int) -> list[tuple[int, str]]:
-    """Make sure original page files + Page rows exist. Returns [(index, filename)]."""
+    """Download every Arabic page (offline save). Reading uses ensure_page()."""
     with session_scope() as s:
         chapter = s.get(models.Chapter, chapter_id)
         if chapter is None:
             raise ValueError("chapter not found")
+        if not asq.is_asq_chapter(chapter.source_id, chapter.source_base_url):
+            raise ValueError("هذا الفصل من مصدر قديم لم يعد مدعومًا؛ أضف العمل من المصدر العربي")
         pages = list(s.scalars(select(models.Page).where(models.Page.chapter_id == chapter_id).order_by(models.Page.index)))
         cdir = chapter_dir(chapter_id)
-        if pages and _page_files_available(cdir, pages):
+        if pages and chapter.pages_count and len(pages) >= chapter.pages_count and _page_files_available(cdir, pages):
             return [(p.index, p.filename) for p in pages]
-        source_id = chapter.source_id
-        pages_count = chapter.pages_count
-        chapter_url = chapter.source_base_url
-        is_asq = asq.is_asq_chapter(source_id, chapter_url)
-
-    if is_asq:
-        return _ensure_asq_original_pages(chapter_id, chapter_url or source_id, cdir)
-
-    downloaded = _download_pages(source_id, cdir)
-
-    with session_scope() as s:
-        chapter = s.get(models.Chapter, chapter_id)
-        if chapter is None:
-            raise ValueError("chapter not found")
-        s.execute(delete(models.Page).where(models.Page.chapter_id == chapter_id))
-        result: list[tuple[int, str]] = []
-        for idx, (rel, _ext) in enumerate(downloaded):
-            s.add(models.Page(chapter_id=chapter_id, index=idx, filename=rel))
-            result.append((idx, rel))
-        chapter.pages_count = len(downloaded)
-        chapter.source_base_url = None
-    return result
+        chapter_url = _chapter_url(chapter)
+    return _ensure_asq_original_pages(chapter_id, chapter_url, cdir)
 
 
 def page_file_for_serving(chapter_id: int, index: int, prefer_original: bool = False) -> tuple[Path, str, bool]:
-    """Return (path, media_type, is_translated_page). Downloads originals on demand."""
+    """Return (path, media_type, is_translated_page) fetching only this page."""
     import mimetypes
 
+    cdir = chapter_dir(chapter_id)
     with session_scope() as s:
         chapter = s.get(models.Chapter, chapter_id)
         if chapter is None:
@@ -628,26 +613,17 @@ def page_file_for_serving(chapter_id: int, index: int, prefer_original: bool = F
         page = s.scalar(
             select(models.Page).where(models.Page.chapter_id == chapter_id, models.Page.index == index)
         )
-        cdir = chapter_dir(chapter_id)
         if page is not None and page.ar_filename and not prefer_original:
             ar_path = cdir / page.ar_filename
             if not ar_path.exists():
                 blobstore.restore_file(ar_path)
             if ar_path.exists() and ar_path.stat().st_size > 500:
                 return ar_path, "image/jpeg", True
-
-    pages = ensure_original_pages(chapter_id)
-    by_index = {i: name for i, name in pages}
-    if index not in by_index:
-        raise FileNotFoundError("page not found")
-    orig = cdir / by_index[index]
+    _idx, rel = ensure_page(chapter_id, index)
+    orig = cdir / rel
     mime = mimetypes.guess_type(str(orig))[0] or "image/jpeg"
     return orig, mime, False
 
-
-# ---------------------------------------------------------------------------
-# Page layouts (bubble editor + re-rendering)
-# ---------------------------------------------------------------------------
 
 def _layout_path(chapter_id: int, index: int) -> Path:
     return chapter_dir(chapter_id) / "layout" / f"{index:03d}.json"
@@ -668,7 +644,7 @@ def _layout_is_stale(layout: dict) -> bool:
     if layout.get("edited"):
         return False
     try:
-        return int(layout.get("version") or 1) < int(translator.LAYOUT_VERSION)
+        return int(layout.get("version") or 1) < int(_translator().LAYOUT_VERSION)
     except (TypeError, ValueError):
         return True
 
@@ -704,7 +680,7 @@ def _render_page_file(chapter_id: int, index: int, src: Path, layout: dict, opts
     dst_rel = f"ar/{index:03d}.jpg"
     cdir = chapter_dir(chapter_id)
     dst = cdir / dst_rel
-    drawn = translator.render_layout(
+    drawn = _translator().render_layout(
         src,
         dst,
         layout,
@@ -758,7 +734,7 @@ def get_page_layout(chapter_id: int, index: int, translate_if_missing: bool = Tr
         raise FileNotFoundError("layout not found")
     src = chapter_dir(chapter_id) / by_index[index]
     provider, entries, llm_conf = _translation_context(manga_id)
-    layout = translator.analyze_page(
+    layout = _translator().analyze_page(
         src,
         lambda texts: _translate_with_cache(
             texts, source_lang, provider, glossary_entries=entries, llm_config=llm_conf
@@ -840,7 +816,7 @@ def rerender_chapter(chapter_id: int) -> dict:
                 if context is None:
                     context = _translation_context(manga_id)
                 provider, entries, llm_conf = context
-                layout = translator.analyze_page(
+                layout = _translator().analyze_page(
                     src,
                     lambda texts: _translate_with_cache(
                         texts, source_lang, provider, glossary_entries=entries, llm_config=llm_conf
@@ -1117,7 +1093,7 @@ def _translate_with_cache(
         seen.add(k)
         missing_keys.append(k)
     if missing_keys:
-        translated = translator.translate_texts(
+        translated = _translator().translate_texts(
             [text_by_key[k] for k in missing_keys],
             source_lang=lang,
             provider=provider,
@@ -1154,7 +1130,7 @@ def _translate_with_cache(
                 # Cache is an optimisation only — never fail a translation job over it.
                 logger.warning("failed to persist translation cache", exc_info=True)
     # Glossaries are applied after the (cached) machine translation, so editing
-    # a glossary entry takes effect without re-querying the translator.
+    # a glossary entry takes effect without re-querying the _translator().
     out_list: list[str] = []
     for k, t in zip(keys, texts):
         value = cached.get(k, t)
@@ -1235,7 +1211,7 @@ def _run_translation_job(job_id: int) -> None:
         try:
             if not src.exists():
                 raise FileNotFoundError(f"missing original page {idx}")
-            layout = translator.analyze_page(
+            layout = _translator().analyze_page(
                 src,
                 lambda texts: _translate_with_cache(
                     texts, source_lang, provider, glossary_entries=entries, llm_config=llm_conf
@@ -1546,93 +1522,19 @@ def _record_sync_meta(manga_id: str, genuinely_new: int = 0) -> None:
 
 
 def sync_manga(manga_id: str, initial: bool = False) -> dict:
-    """Fetch the feed of a library manga and add chapters that aren't stored yet."""
+    """Fetch new Arabic chapters for a library manga."""
     with session_scope() as s:
         manga = s.get(models.Manga, manga_id)
         if manga is None:
             raise ValueError("manga not found")
-        source = _manga_source(manga)
+        if _manga_source(manga) != "asq":
+            raise ValueError("هذا العمل من مصدر قديم لم يعد مدعومًا؛ أضفه من المصدر العربي")
         manga_title = manga.title_ar or manga.title or ""
-        existing_rows = list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga_id)))
-        existing_keys = {c.number_key for c in existing_rows}
-        existing_lang = {c.number_key: c.language for c in existing_rows}
-        auto_translate = bool(manga.auto_translate)
+        existing_keys = set(s.scalars(select(models.Chapter.number_key).where(models.Chapter.manga_id == manga_id)))
         first_sync = len(existing_keys) == 0
-        # Chapters published before we started watching are backfill: add them
-        # quietly (no "new" badge, no automatic translation). Only chapters
-        # released after this moment count as genuinely new arrivals.
-        watch_started = manga.watch_started_at or manga.added_at or models.utcnow()
-
-    treat_as_initial = initial or first_sync
-
-    if source == "asq":
-        return _sync_asq_manga(manga_id, manga_title, initial=treat_as_initial, existing_keys=existing_keys)
-
-    feed = md.get_feed(manga_id, MANGADEX_LANGS, limit=max(POLL_PAGE_LIMIT, INITIAL_CHAPTER_LIMIT + 5))
-    by_key: dict[str, list[dict]] = {}
-    for ch in feed:
-        key = ch.get("number_key") or "0"
-        by_key.setdefault(key, []).append(ch)
-    picked = _pick_feed(by_key)
-
-    # Arabic scanlations that appear after the English chapter was imported
-    # replace it instead of being ignored as a duplicate chapter number.
-    upgraded = 0
-    for ch in picked:
-        key = ch.get("number_key") or "0"
-        if key in existing_keys and ch.get("language") == "ar" and existing_lang.get(key) != "ar":
-            try:
-                if _upgrade_chapter_to_arabic(manga_id, ch):
-                    upgraded += 1
-                    existing_lang[key] = "ar"
-            except Exception:  # noqa: BLE001
-                logger.warning("arabic upgrade failed for %s chapter %s", manga_id, key, exc_info=True)
-
-    new_items = [c for c in picked if c["number_key"] not in existing_keys]
-    if treat_as_initial:
-        new_items = new_items[:INITIAL_CHAPTER_LIMIT]
-
-    added = 0
-    queued = 0
-    genuinely_new = 0
-    chapter_ids: list[int] = []
-    if new_items:
-        with session_scope() as s:
-            for ch in new_items:
-                lang = ch.get("language") or "en"
-                is_ar = lang == "ar"
-                publish_at = ch.get("publish_at")
-                is_new = not treat_as_initial and publish_at is not None and publish_at > watch_started
-                chapter = _add_chapter_row(s, manga_id, ch, is_new=is_new)
-                chapter_ids.append(chapter.id)
-                added += 1
-                if is_new:
-                    genuinely_new += 1
-                if not is_ar and is_new and auto_translate:
-                    chapter.status = "queued"
-                    s.add(
-                        models.Job(
-                            chapter_id=chapter.id, status="queued", progress=0, message="في قائمة الانتظار"
-                        )
-                    )
-                    queued += 1
-    _record_sync_meta(manga_id, genuinely_new)
-    if queued:
-        _wake.set()
-    if genuinely_new:
-        notify(
-            "new_chapter",
-            f"فصول جديدة في «{manga_title}»",
-            f"نزل {genuinely_new} فصلًا جديدًا في «{manga_title}».",
-            manga_id=manga_id,
-        )
-    return {
-        "added": added,
-        "queued": queued,
-        "upgraded": upgraded,
-        "chapter_ids": chapter_ids,
-        "initial": treat_as_initial,
-    }
+    return _sync_asq_manga(
+        manga_id, manga_title, initial=bool(initial or first_sync), existing_keys=existing_keys
+    )
 
 
 def _sort_chapter_dicts(items: list[dict]) -> list[dict]:
@@ -1747,64 +1649,18 @@ def _add_asq_to_library(manga_id: str, auto_translate: bool | None = None) -> di
 
 
 def add_to_library(manga_id: str, auto_translate: bool | None = None) -> dict:
-    """Add a manga (MangaDex or the Arabic 3asq source) to the library, fetch its cover and import its chapters."""
-    if _is_asq_manga_id(manga_id):
-        return _add_asq_to_library(manga_id, auto_translate)
-    info = md.get_manga(manga_id)
-    if auto_translate is None:
-        auto_translate = default_auto_translate()
-    with session_scope() as s:
-        manga = s.get(models.Manga, manga_id)
-        if manga is None:
-            manga = models.Manga(
-                id=manga_id,
-                title=info["title"],
-                title_ar=info.get("title_ar"),
-                description=info.get("description"),
-                cover_remote=info.get("cover_remote"),
-                year=info.get("year"),
-                status=info.get("status"),
-                tags=json.dumps(info.get("tags") or [], ensure_ascii=False),
-                original_language=info.get("original_language"),
-                source="mangadex",
-                auto_translate=auto_translate,
-            )
-            s.add(manga)
-        else:
-            manga.auto_translate = auto_translate
-
-    cover_file = None
-    if info.get("cover_remote"):
-        dest = COVERS_DIR / cover_cache_name(manga_id)
-        try:
-            md.fetch_cover(manga_id, info["cover_remote"], dest)
-            if dest.exists() and dest.stat().st_size > 500:
-                cover_file = dest.name
-                blobstore.sync_file(dest)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("cover failed: %s", exc)
-    with session_scope() as s:
-        manga = s.get(models.Manga, manga_id)
-        if manga is not None and cover_file:
-            manga.cover_file = cover_file
-
-    try:
-        result = sync_manga(manga_id, initial=True)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("initial sync failed for %s: %s", manga_id, exc)
-        with session_scope() as s:
-            manga = s.get(models.Manga, manga_id)
-            if manga is not None:
-                manga.last_error = str(exc)[:500]
-                manga.last_checked_at = models.utcnow()
-        result = {"added": 0, "queued": 0, "upgraded": 0, "chapter_ids": [], "initial": True, "error": str(exc)}
-    return result
+    """Add an Arabic-source manga to the library and import its chapters."""
+    raw = str(manga_id or "").strip()
+    if "mangadex" in raw.lower():
+        raise asq.AsqError("تمت إزالة MangaDex؛ ابحث عن العمل في المصدر العربي")
+    canonical = raw if asq.is_asq_id(raw) else asq.PREFIX + asq.slug_of(raw)
+    return _add_asq_to_library(canonical, auto_translate=False)
 
 
 def sync_all() -> dict:
     """Check every library manga once (used by the watcher and the external cron endpoint)."""
     with session_scope() as s:
-        records = [(m.id, m.title_ar or m.title or "") for m in s.scalars(select(models.Manga))]
+        records = [(m.id, m.title_ar or m.title or "") for m in s.scalars(select(models.Manga)) if _manga_source(m) == "asq"]
     added = 0
     upgraded = 0
     queued = 0
@@ -1871,74 +1727,16 @@ def _watcher_loop() -> None:
 
 
 def import_more_chapters(manga_id: str, count: int = 50) -> dict:
-    """Fetch chapters beyond the recent window (quiet backfill, no auto-translation)."""
+    """Fetch older Arabic chapters beyond the recent window."""
     count = max(1, min(int(count), 200))
     with session_scope() as s:
         manga = s.get(models.Manga, manga_id)
         if manga is None:
             raise ValueError("manga not found")
-        if _manga_source(manga) == "asq":
-            return _import_more_asq(manga_id, count)
-        existing_keys = set(
-            s.scalars(select(models.Chapter.number_key).where(models.Chapter.manga_id == manga_id))
-        )
+        if _manga_source(manga) != "asq":
+            raise ValueError("هذا العمل من مصدر قديم لم يعد مدعومًا")
+    return _import_more_asq(manga_id, count)
 
-    added = 0
-    chapter_ids: list[int] = []
-    offset = POLL_PAGE_LIMIT
-    pages_scanned = 0
-    while added < count and offset < 3000 and pages_scanned < 8:
-        feed = md.get_feed(manga_id, MANGADEX_LANGS, limit=100, offset=offset)
-        pages_scanned += 1
-        if not feed:
-            break
-        by_key: dict[str, list[dict]] = {}
-        for ch in feed:
-            key = ch.get("number_key") or "0"
-            by_key.setdefault(key, []).append(ch)
-        picked = _pick_feed(by_key)
-        new_items = [c for c in picked if c["number_key"] not in existing_keys]
-        if new_items:
-            with session_scope() as s:
-                for ch in new_items:
-                    if added >= count:
-                        break
-                    lang = ch.get("language") or "en"
-                    is_ar = lang == "ar"
-                    chapter = models.Chapter(
-                        manga_id=manga_id,
-                        source_id=ch["source_id"],
-                        number=ch.get("number") or "0",
-                        number_key=ch.get("number_key") or "0",
-                        title=ch.get("title"),
-                        volume=ch.get("volume"),
-                        language=lang,
-                        pages_count=int(ch.get("pages") or 0),
-                        group_name=ch.get("group_name"),
-                        publish_at=ch.get("publish_at"),
-                        is_new=False,
-                        status="ready" if is_ar else "available",
-                        is_translated=is_ar,
-                    )
-                    s.add(chapter)
-                    s.flush()
-                    chapter_ids.append(chapter.id)
-                    existing_keys.add(chapter.number_key)
-                    added += 1
-        offset += 100
-        if len(feed) < 100:
-            break
-    with session_scope() as s:
-        manga = s.get(models.Manga, manga_id)
-        if manga is not None:
-            manga.last_checked_at = models.utcnow()
-            manga.last_error = None
-    return {"added": added, "chapter_ids": chapter_ids, "offset": offset}
-
-
-# ---------------------------------------------------------------------------
-# Offline downloads & storage management
-# ---------------------------------------------------------------------------
 
 def _dir_size(path: Path) -> int:
     total = 0
@@ -2061,24 +1859,18 @@ def _recover_stuck_jobs() -> None:
 
 
 def start_background() -> None:
+    """Light mode: only the new-chapter watcher runs in the background."""
     import os
 
     if os.getenv("HIBR_DISABLE_WORKER", "0") == "1":
-        logger.info("background workers disabled via HIBR_DISABLE_WORKER")
+        logger.info("background watcher disabled via HIBR_DISABLE_WORKER")
         return
     with _threads_lock:
-        if _threads.get("worker") and _threads["worker"].is_alive():
+        if _threads.get("watcher") and _threads["watcher"].is_alive():
             return
         _stop.clear()
-        try:
-            _recover_stuck_jobs()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("could not recover interrupted jobs: %s", exc)
-        worker = threading.Thread(target=_worker_loop, name="hibr-worker", daemon=True)
         watcher = threading.Thread(target=_watcher_loop, name="hibr-watcher", daemon=True)
-        _threads["worker"] = worker
         _threads["watcher"] = watcher
-        worker.start()
         watcher.start()
 
 

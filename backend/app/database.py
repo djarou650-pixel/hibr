@@ -64,7 +64,7 @@ def run_migrations() -> None:
         ("chapters", "last_read_at", "DATETIME"),
         ("jobs", "priority", "INTEGER NOT NULL DEFAULT 0"),
         ("pages", "error", "TEXT"),
-        ("manga", "source", "VARCHAR(32) NOT NULL DEFAULT 'mangadex'"),
+        ("manga", "source", "VARCHAR(32) NOT NULL DEFAULT 'asq'"),
     ]
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())
