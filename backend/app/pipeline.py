@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import re
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -12,9 +13,9 @@ from datetime import datetime
 from pathlib import Path
 
 import httpx
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
-from . import glossary, mangadex as md
+from . import asq, blobstore, glossary, mangadex as md
 from . import models, translator
 from .config import (
     CHAPTERS_DIR,
@@ -122,6 +123,92 @@ def _render_options() -> dict:
         "min_font_size": min_font_size(),
         "caption_style": caption_style(),
     }
+
+
+# ---------------------------------------------------------------------------
+# Notifications (persisted events shown in the app / pushed to the phone)
+# ---------------------------------------------------------------------------
+
+NOTIFICATION_KEEP = 200
+
+
+def notify(kind: str, title: str, body: str = "", manga_id: str | None = None, chapter_id: int | None = None) -> None:
+    """Record an event for the notifications feed. Never raises."""
+    try:
+        with session_scope() as s:
+            s.add(
+                models.Notification(
+                    kind=kind,
+                    title=str(title)[:200],
+                    body=str(body or "")[:800],
+                    manga_id=manga_id,
+                    chapter_id=chapter_id,
+                )
+            )
+            s.flush()
+            newest = s.scalar(select(func.max(models.Notification.id)))
+            if newest and newest > NOTIFICATION_KEEP:
+                s.execute(
+                    delete(models.Notification).where(models.Notification.id <= newest - NOTIFICATION_KEEP)
+                )
+    except Exception:  # noqa: BLE001
+        logger.warning("could not store notification", exc_info=True)
+
+
+def list_notifications(after_id: int = 0, limit: int = 20) -> dict:
+    limit = max(1, min(int(limit or 20), 100))
+    with session_scope() as s:
+        query = select(models.Notification).order_by(models.Notification.id.desc())
+        if after_id > 0:
+            query = select(models.Notification).where(models.Notification.id > after_id).order_by(models.Notification.id.asc())
+        rows = list(s.scalars(query.limit(limit if after_id <= 0 else 100)))
+        unread = s.scalar(
+            select(func.count()).select_from(models.Notification).where(models.Notification.read == False)  # noqa: E712
+        ) or 0
+    return {
+        "items": [
+            {
+                "id": r.id,
+                "kind": r.kind,
+                "title": r.title,
+                "body": r.body,
+                "manga_id": r.manga_id,
+                "chapter_id": r.chapter_id,
+                "created_at": (r.created_at.isoformat() + "Z") if r.created_at else None,
+                "read": bool(r.read),
+            }
+            for r in rows
+        ],
+        "unread": int(unread),
+    }
+
+
+def mark_notifications_read(ids: list[int] | None = None, mark_all: bool = False) -> int:
+    with session_scope() as s:
+        if mark_all:
+            rows = list(s.scalars(select(models.Notification).where(models.Notification.read == False)))  # noqa: E712
+        elif ids:
+            rows = list(s.scalars(select(models.Notification).where(models.Notification.id.in_([int(i) for i in ids[:200]]))))
+        else:
+            rows = []
+        for row in rows:
+            row.read = True
+        return len(rows)
+
+
+def cover_cache_name(manga_id: str) -> str:
+    """Local cover filename; ':' is not allowed in Windows paths."""
+    return f"{str(manga_id).replace(':', '_')}.jpg"
+
+
+def _is_asq_manga_id(manga_id: str | None) -> bool:
+    return asq.is_asq_id(manga_id)
+
+
+def _manga_source(manga) -> str:
+    if manga is None:
+        return "mangadex"
+    return "asq" if (getattr(manga, "source", None) == "asq" or asq.is_asq_id(manga.id)) else "mangadex"
 
 
 def friendly_error(exc: Exception | str) -> str:
@@ -373,6 +460,7 @@ def _download_one(url: str, dest: Path) -> None:
             if attempt == 3:
                 raise
             time.sleep(0.15 * (attempt + 1))
+    blobstore.sync_file(dest)
 
 
 def _download_pages(source_id: str, dest_dir: Path, force_refresh: bool = False) -> list[tuple[str, str]]:
@@ -442,6 +530,59 @@ def _download_pages(source_id: str, dest_dir: Path, force_refresh: bool = False)
     return [(name, ext) for name, ext in expected]
 
 
+def _page_files_available(cdir: Path, pages: list) -> bool:
+    """True when every page file exists locally (restoring mirrored files from the DB if needed)."""
+    if not pages:
+        return False
+    ok = True
+    for p in pages:
+        fp = cdir / p.filename
+        if not fp.exists():
+            blobstore.restore_file(fp)
+        try:
+            if not fp.exists() or fp.stat().st_size <= 200:
+                ok = False
+        except OSError:
+            ok = False
+    return ok
+
+
+def _ensure_asq_original_pages(chapter_id: int, chapter_url: str, cdir: Path) -> list[tuple[int, str]]:
+    """Download the Arabic pages of a 3asq chapter into orig/ and store Page rows."""
+    existing = None
+    if (cdir / "orig").exists():
+        # Resume an interrupted download without re-fetching finished pages.
+        with session_scope() as s:
+            chapter = s.get(models.Chapter, chapter_id)
+            if chapter is not None and chapter.source_base_url == chapter_url:
+                rows = list(s.scalars(select(models.Page).where(models.Page.chapter_id == chapter_id)))
+                if rows and _page_files_available(cdir, rows):
+                    return [(p.index, p.filename) for p in sorted(rows, key=lambda p: p.index)]
+    if not str(chapter_url or "").startswith(("http://", "https://")):
+        # Fallback for rows that only carry "asq:<slug>:<chap>" as source_id.
+        parts = str(chapter_url or "").split(":")
+        if len(parts) == 3 and parts[0] == "asq" and parts[1] and parts[2]:
+            chapter_url = f"{asq.BASE_URL}/manga/{parts[1]}/{parts[2]}/"
+        else:
+            raise ValueError("رابط الفصل غير متوفر")
+    urls = asq.get_chapter_pages(chapter_url)
+    downloaded = asq.download_chapter_images(urls, cdir, chapter_url)
+    for rel, _ext in downloaded:
+        blobstore.sync_file(cdir / rel)
+    with session_scope() as s:
+        chapter = s.get(models.Chapter, chapter_id)
+        if chapter is None:
+            raise ValueError("chapter not found")
+        s.execute(delete(models.Page).where(models.Page.chapter_id == chapter_id))
+        result: list[tuple[int, str]] = []
+        for idx, (rel, _ext) in enumerate(downloaded):
+            s.add(models.Page(chapter_id=chapter_id, index=idx, filename=rel))
+            result.append((idx, rel))
+        chapter.pages_count = len(downloaded)
+        chapter.error = None
+    return result
+
+
 def ensure_original_pages(chapter_id: int) -> list[tuple[int, str]]:
     """Make sure original page files + Page rows exist. Returns [(index, filename)]."""
     with session_scope() as s:
@@ -450,10 +591,15 @@ def ensure_original_pages(chapter_id: int) -> list[tuple[int, str]]:
             raise ValueError("chapter not found")
         pages = list(s.scalars(select(models.Page).where(models.Page.chapter_id == chapter_id).order_by(models.Page.index)))
         cdir = chapter_dir(chapter_id)
-        if pages and all((cdir / p.filename).exists() for p in pages):
+        if pages and _page_files_available(cdir, pages):
             return [(p.index, p.filename) for p in pages]
         source_id = chapter.source_id
         pages_count = chapter.pages_count
+        chapter_url = chapter.source_base_url
+        is_asq = asq.is_asq_chapter(source_id, chapter_url)
+
+    if is_asq:
+        return _ensure_asq_original_pages(chapter_id, chapter_url or source_id, cdir)
 
     downloaded = _download_pages(source_id, cdir)
 
@@ -485,6 +631,8 @@ def page_file_for_serving(chapter_id: int, index: int, prefer_original: bool = F
         cdir = chapter_dir(chapter_id)
         if page is not None and page.ar_filename and not prefer_original:
             ar_path = cdir / page.ar_filename
+            if not ar_path.exists():
+                blobstore.restore_file(ar_path)
             if ar_path.exists() and ar_path.stat().st_size > 500:
                 return ar_path, "image/jpeg", True
 
@@ -512,6 +660,7 @@ def _save_layout_file(chapter_id: int, index: int, layout: dict) -> None:
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(layout, fh, ensure_ascii=False)
     tmp.replace(path)
+    blobstore.sync_file(path)
 
 
 def _layout_is_stale(layout: dict) -> bool:
@@ -565,6 +714,7 @@ def _render_page_file(chapter_id: int, index: int, src: Path, layout: dict, opts
         caption_style=options["caption_style"],
     )
     _save_layout_file(chapter_id, index, layout)
+    blobstore.sync_file(dst)
     with session_scope() as s:
         page = s.scalar(
             select(models.Page).where(models.Page.chapter_id == chapter_id, models.Page.index == index)
@@ -1047,6 +1197,7 @@ def _run_translation_job(job_id: int) -> None:
                 chapter.status = "failed"
                 chapter.error = message
         _clear_control(job_id)
+        _notify_translation_failed(chapter_id, message)
         return
     total = len(pages)
 
@@ -1187,12 +1338,15 @@ def _run_translation_job(job_id: int) -> None:
                 chapter.error = message[:900]
                 chapter.pages_count = total
         _clear_control(job_id)
+        _notify_translation_failed(chapter_id, message)
         return
 
     _finish_ready(job_id, chapter_id, total)
 
 
 def _finish_ready(job_id: int, chapter_id: int, total: int) -> None:
+    manga_title = ""
+    chapter_number = ""
     with session_scope() as s:
         chapter = s.get(models.Chapter, chapter_id)
         if chapter is not None:
@@ -1200,6 +1354,10 @@ def _finish_ready(job_id: int, chapter_id: int, total: int) -> None:
             chapter.status = "ready"
             chapter.error = None
             chapter.pages_count = total
+            chapter_number = chapter.number or ""
+            manga = s.get(models.Manga, chapter.manga_id)
+            if manga is not None:
+                manga_title = manga.title_ar or manga.title or ""
         job = s.get(models.Job, job_id)
         if job is not None:
             job.status = "done"
@@ -1208,6 +1366,32 @@ def _finish_ready(job_id: int, chapter_id: int, total: int) -> None:
             job.message = "اكتملت الترجمة"
             job.finished_at = models.utcnow()
     _clear_control(job_id)
+    if manga_title:
+        notify(
+            "translation_done",
+            f"اكتملت الترجمة في «{manga_title}»",
+            f"الفصل {chapter_number} جاهز للقراءة.",
+            chapter_id=chapter_id,
+        )
+
+
+def _notify_translation_failed(chapter_id: int, message: str) -> None:
+    try:
+        with session_scope() as s:
+            chapter = s.get(models.Chapter, chapter_id)
+            manga = s.get(models.Manga, chapter.manga_id) if chapter is not None else None
+            manga_title = (manga.title_ar or manga.title) if manga is not None else ""
+            number = chapter.number if chapter is not None else ""
+        if manga_title:
+            notify(
+                "translation_failed",
+                f"تعذّرت الترجمة في «{manga_title}»",
+                f"الفصل {number}: {str(message)[:200]}",
+                manga_id=manga.id if manga is not None else None,
+                chapter_id=chapter_id,
+            )
+    except Exception:  # noqa: BLE001
+        logger.warning("could not record failure notification", exc_info=True)
 
 
 def _worker_loop() -> None:
@@ -1266,15 +1450,112 @@ def _pick_feed(candidates: dict[str, list[dict]]) -> list[dict]:
     return picked
 
 
+def _add_chapter_row(session, manga_id: str, ch: dict, *, is_new: bool):
+    lang = ch.get("language") or "en"
+    is_ar = lang == "ar"
+    chapter = models.Chapter(
+        manga_id=manga_id,
+        source_id=ch["source_id"],
+        number=ch.get("number") or "0",
+        number_key=ch.get("number_key") or "0",
+        title=ch.get("title"),
+        volume=ch.get("volume"),
+        language=lang,
+        pages_count=int(ch.get("pages") or 0),
+        group_name=ch.get("group_name"),
+        publish_at=ch.get("publish_at"),
+        is_new=is_new,
+        status="ready" if is_ar else "available",
+        is_translated=is_ar,
+        source_hash=None,
+        source_base_url=ch.get("source_base_url"),
+    )
+    session.add(chapter)
+    session.flush()
+    return chapter
+
+
+def _cancel_chapter_jobs(session, chapter_id: int, message: str) -> list[int]:
+    running: list[int] = []
+    jobs = session.scalars(
+        select(models.Job).where(
+            models.Job.chapter_id == chapter_id,
+            models.Job.status.in_(("queued", "paused", "running")),
+        )
+    )
+    for job in jobs:
+        if job.status == "running":
+            running.append(job.id)
+        else:
+            job.status = "cancelled"
+            job.message = message
+            job.finished_at = models.utcnow()
+    return running
+
+
+def _upgrade_chapter_to_arabic(manga_id: str, ch: dict) -> bool:
+    """Replace an English chapter with its Arabic scanlation once one appears."""
+    key = ch.get("number_key") or "0"
+    old_id = None
+    running: list[int] = []
+    with session_scope() as s:
+        old = s.scalar(
+            select(models.Chapter).where(models.Chapter.manga_id == manga_id, models.Chapter.number_key == key)
+        )
+        if old is None or old.language == "ar":
+            return False
+        existing = s.scalar(select(models.Chapter).where(models.Chapter.source_id == ch["source_id"]))
+        if existing is not None and existing.id != old.id:
+            return False
+        old_id = old.id
+        running = _cancel_chapter_jobs(s, old_id, "استُبدل الفصل بنسخة عربية")
+        old.source_id = ch["source_id"]
+        old.language = "ar"
+        old.status = "ready"
+        old.is_translated = True
+        old.error = None
+        old.title = ch.get("title") or old.title
+        old.group_name = ch.get("group_name") or old.group_name
+        old.pages_count = int(ch.get("pages") or 0)
+        old.source_base_url = ch.get("source_base_url")
+        old.source_hash = None
+        old.last_page = 0
+        if ch.get("publish_at") is not None:
+            old.publish_at = ch["publish_at"]
+    for job_id in running:
+        _set_control(job_id, "cancel")
+    # Drop the old English pages (files + DB rows) so the Arabic original is fetched fresh.
+    try:
+        with session_scope() as s:
+            s.execute(delete(models.Page).where(models.Page.chapter_id == old_id))
+        shutil.rmtree(CHAPTERS_DIR / str(old_id), ignore_errors=True)
+        blobstore.delete_prefix(f"chapters/{old_id}")
+    except Exception:  # noqa: BLE001
+        logger.warning("could not clean old pages of chapter %s after Arabic upgrade", old_id, exc_info=True)
+    return True
+
+
+def _record_sync_meta(manga_id: str, genuinely_new: int = 0) -> None:
+    with session_scope() as s:
+        manga = s.get(models.Manga, manga_id)
+        if manga is not None:
+            manga.last_checked_at = models.utcnow()
+            manga.last_error = None
+            if genuinely_new:
+                manga.last_new_chapter_at = models.utcnow()
+
+
 def sync_manga(manga_id: str, initial: bool = False) -> dict:
-    """Fetch MangaDex feed for a library manga and add chapters that aren't stored yet."""
+    """Fetch the feed of a library manga and add chapters that aren't stored yet."""
     with session_scope() as s:
         manga = s.get(models.Manga, manga_id)
         if manga is None:
             raise ValueError("manga not found")
-        existing_keys = set(
-            s.scalars(select(models.Chapter.number_key).where(models.Chapter.manga_id == manga_id))
-        )
+        source = _manga_source(manga)
+        manga_title = manga.title_ar or manga.title or ""
+        existing_rows = list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga_id)))
+        existing_keys = {c.number_key for c in existing_rows}
+        existing_lang = {c.number_key: c.language for c in existing_rows}
         auto_translate = bool(manga.auto_translate)
         first_sync = len(existing_keys) == 0
         # Chapters published before we started watching are backfill: add them
@@ -1282,15 +1563,32 @@ def sync_manga(manga_id: str, initial: bool = False) -> dict:
         # released after this moment count as genuinely new arrivals.
         watch_started = manga.watch_started_at or manga.added_at or models.utcnow()
 
+    treat_as_initial = initial or first_sync
+
+    if source == "asq":
+        return _sync_asq_manga(manga_id, manga_title, initial=treat_as_initial, existing_keys=existing_keys)
+
     feed = md.get_feed(manga_id, MANGADEX_LANGS, limit=max(POLL_PAGE_LIMIT, INITIAL_CHAPTER_LIMIT + 5))
     by_key: dict[str, list[dict]] = {}
     for ch in feed:
         key = ch.get("number_key") or "0"
         by_key.setdefault(key, []).append(ch)
     picked = _pick_feed(by_key)
-    new_items = [c for c in picked if c["number_key"] not in existing_keys]
 
-    treat_as_initial = initial or first_sync
+    # Arabic scanlations that appear after the English chapter was imported
+    # replace it instead of being ignored as a duplicate chapter number.
+    upgraded = 0
+    for ch in picked:
+        key = ch.get("number_key") or "0"
+        if key in existing_keys and ch.get("language") == "ar" and existing_lang.get(key) != "ar":
+            try:
+                if _upgrade_chapter_to_arabic(manga_id, ch):
+                    upgraded += 1
+                    existing_lang[key] = "ar"
+            except Exception:  # noqa: BLE001
+                logger.warning("arabic upgrade failed for %s chapter %s", manga_id, key, exc_info=True)
+
+    new_items = [c for c in picked if c["number_key"] not in existing_keys]
     if treat_as_initial:
         new_items = new_items[:INITIAL_CHAPTER_LIMIT]
 
@@ -1300,36 +1598,12 @@ def sync_manga(manga_id: str, initial: bool = False) -> dict:
     chapter_ids: list[int] = []
     if new_items:
         with session_scope() as s:
-            manga = s.get(models.Manga, manga_id)
             for ch in new_items:
                 lang = ch.get("language") or "en"
                 is_ar = lang == "ar"
                 publish_at = ch.get("publish_at")
-                is_new = (
-                    not treat_as_initial
-                    and publish_at is not None
-                    and publish_at > watch_started
-                )
-                status = "ready" if is_ar else "available"
-                is_translated = is_ar
-                chapter = models.Chapter(
-                    manga_id=manga_id,
-                    source_id=ch["source_id"],
-                    number=ch.get("number") or "0",
-                    number_key=ch.get("number_key") or "0",
-                    title=ch.get("title"),
-                    volume=ch.get("volume"),
-                    language=lang,
-                    pages_count=int(ch.get("pages") or 0),
-                    group_name=ch.get("group_name"),
-                    publish_at=publish_at,
-                    is_new=is_new,
-                    status=status,
-                    is_translated=is_translated,
-                    source_hash=None,
-                )
-                s.add(chapter)
-                s.flush()
+                is_new = not treat_as_initial and publish_at is not None and publish_at > watch_started
+                chapter = _add_chapter_row(s, manga_id, ch, is_new=is_new)
                 chapter_ids.append(chapter.id)
                 added += 1
                 if is_new:
@@ -1342,24 +1616,140 @@ def sync_manga(manga_id: str, initial: bool = False) -> dict:
                         )
                     )
                     queued += 1
-            if manga is not None:
-                manga.last_checked_at = models.utcnow()
-                manga.last_error = None
-                if genuinely_new:
-                    manga.last_new_chapter_at = models.utcnow()
-    else:
-        with session_scope() as s:
-            manga = s.get(models.Manga, manga_id)
-            if manga is not None:
-                manga.last_checked_at = models.utcnow()
-                manga.last_error = None
+    _record_sync_meta(manga_id, genuinely_new)
     if queued:
         _wake.set()
-    return {"added": added, "queued": queued, "chapter_ids": chapter_ids, "initial": treat_as_initial}
+    if genuinely_new:
+        notify(
+            "new_chapter",
+            f"فصول جديدة في «{manga_title}»",
+            f"نزل {genuinely_new} فصلًا جديدًا في «{manga_title}».",
+            manga_id=manga_id,
+        )
+    return {
+        "added": added,
+        "queued": queued,
+        "upgraded": upgraded,
+        "chapter_ids": chapter_ids,
+        "initial": treat_as_initial,
+    }
+
+
+def _sort_chapter_dicts(items: list[dict]) -> list[dict]:
+    """Same ordering as sort_chapters() but for the plain dicts returned by source adapters."""
+    return sorted(items, key=lambda c: (number_value(c.get("number")), c.get("number") or ""))
+
+
+def _sync_asq_manga(manga_id: str, manga_title: str, *, initial: bool, existing_keys: set[str]) -> dict:
+    items = _sort_chapter_dicts(asq.get_chapters(manga_id))
+    new_items = [c for c in items if (c.get("number_key") or "0") not in existing_keys]
+    if initial:
+        new_items = new_items[-INITIAL_CHAPTER_LIMIT:]
+    added = 0
+    genuinely_new = 0
+    chapter_ids: list[int] = []
+    if new_items:
+        with session_scope() as s:
+            for ch in new_items:
+                is_new = not initial
+                chapter = _add_chapter_row(s, manga_id, ch, is_new=is_new)
+                chapter_ids.append(chapter.id)
+                added += 1
+                if is_new:
+                    genuinely_new += 1
+    _record_sync_meta(manga_id, genuinely_new)
+    if genuinely_new:
+        notify(
+            "new_chapter",
+            f"فصول عربية جديدة في «{manga_title}»",
+            f"نزل {genuinely_new} فصلًا عربيًا جديدًا في «{manga_title}».",
+            manga_id=manga_id,
+        )
+    return {
+        "added": added,
+        "queued": 0,
+        "upgraded": 0,
+        "chapter_ids": chapter_ids,
+        "initial": initial,
+    }
+
+
+def _import_more_asq(manga_id: str, count: int) -> dict:
+    with session_scope() as s:
+        manga = s.get(models.Manga, manga_id)
+        if manga is None:
+            raise ValueError("manga not found")
+        existing_keys = set(s.scalars(select(models.Chapter.number_key).where(models.Chapter.manga_id == manga_id)))
+    items = _sort_chapter_dicts(asq.get_chapters(manga_id))
+    new_items = [c for c in items if (c.get("number_key") or "0") not in existing_keys][:count]
+    chapter_ids: list[int] = []
+    with session_scope() as s:
+        for ch in new_items:
+            chapter = _add_chapter_row(s, manga_id, ch, is_new=False)
+            chapter_ids.append(chapter.id)
+    _record_sync_meta(manga_id)
+    return {"added": len(chapter_ids), "chapter_ids": chapter_ids, "offset": 0}
+
+
+def _add_asq_to_library(manga_id: str, auto_translate: bool | None = None) -> dict:
+    slug = asq.slug_of(manga_id)
+    canonical = asq.PREFIX + slug
+    info = asq.get_manga(canonical)
+    if auto_translate is None:
+        auto_translate = default_auto_translate()
+    with session_scope() as s:
+        manga = s.get(models.Manga, canonical)
+        if manga is None:
+            manga = models.Manga(
+                id=canonical,
+                title=info["title"],
+                title_ar=info.get("title_ar"),
+                description=info.get("description"),
+                cover_remote=info.get("cover_remote"),
+                year=info.get("year"),
+                status=info.get("status"),
+                tags=json.dumps(info.get("tags") or [], ensure_ascii=False),
+                original_language=info.get("original_language") or "ja",
+                source="asq",
+                auto_translate=auto_translate,
+            )
+            s.add(manga)
+        else:
+            manga.source = "asq"
+            manga.auto_translate = auto_translate
+            manga.title = info.get("title") or manga.title
+            manga.title_ar = info.get("title_ar") or manga.title_ar
+            if info.get("cover_remote"):
+                manga.cover_remote = info["cover_remote"]
+
+    cover_file = None
+    if info.get("cover_remote"):
+        dest = COVERS_DIR / cover_cache_name(canonical)
+        if asq.fetch_cover(info["cover_remote"], dest) and dest.exists() and dest.stat().st_size > 500:
+            cover_file = dest.name
+            blobstore.sync_file(dest)
+    with session_scope() as s:
+        manga = s.get(models.Manga, canonical)
+        if manga is not None and cover_file:
+            manga.cover_file = cover_file
+    try:
+        result = sync_manga(canonical, initial=True)
+        result["slug"] = slug
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("initial asq sync failed for %s: %s", canonical, exc)
+        with session_scope() as s:
+            manga = s.get(models.Manga, canonical)
+            if manga is not None:
+                manga.last_error = str(exc)[:500]
+                manga.last_checked_at = models.utcnow()
+        result = {"added": 0, "queued": 0, "upgraded": 0, "chapter_ids": [], "initial": True, "error": str(exc)}
+    return result
 
 
 def add_to_library(manga_id: str, auto_translate: bool | None = None) -> dict:
-    """Add a MangaDex manga to the library, download its cover and import its feed."""
+    """Add a manga (MangaDex or the Arabic 3asq source) to the library, fetch its cover and import its chapters."""
+    if _is_asq_manga_id(manga_id):
+        return _add_asq_to_library(manga_id, auto_translate)
     info = md.get_manga(manga_id)
     if auto_translate is None:
         auto_translate = default_auto_translate()
@@ -1374,8 +1764,9 @@ def add_to_library(manga_id: str, auto_translate: bool | None = None) -> dict:
                 cover_remote=info.get("cover_remote"),
                 year=info.get("year"),
                 status=info.get("status"),
-                tags=__import__("json").dumps(info.get("tags") or [], ensure_ascii=False),
+                tags=json.dumps(info.get("tags") or [], ensure_ascii=False),
                 original_language=info.get("original_language"),
+                source="mangadex",
                 auto_translate=auto_translate,
             )
             s.add(manga)
@@ -1384,11 +1775,12 @@ def add_to_library(manga_id: str, auto_translate: bool | None = None) -> dict:
 
     cover_file = None
     if info.get("cover_remote"):
-        dest = COVERS_DIR / f"{manga_id}.jpg"
+        dest = COVERS_DIR / cover_cache_name(manga_id)
         try:
             md.fetch_cover(manga_id, info["cover_remote"], dest)
             if dest.exists() and dest.stat().st_size > 500:
                 cover_file = dest.name
+                blobstore.sync_file(dest)
         except Exception as exc:  # noqa: BLE001
             logger.warning("cover failed: %s", exc)
     with session_scope() as s:
@@ -1405,7 +1797,58 @@ def add_to_library(manga_id: str, auto_translate: bool | None = None) -> dict:
             if manga is not None:
                 manga.last_error = str(exc)[:500]
                 manga.last_checked_at = models.utcnow()
-        result = {"added": 0, "queued": 0, "chapter_ids": [], "initial": True, "error": str(exc)}
+        result = {"added": 0, "queued": 0, "upgraded": 0, "chapter_ids": [], "initial": True, "error": str(exc)}
+    return result
+
+
+def sync_all() -> dict:
+    """Check every library manga once (used by the watcher and the external cron endpoint)."""
+    with session_scope() as s:
+        records = [(m.id, m.title_ar or m.title or "") for m in s.scalars(select(models.Manga))]
+    added = 0
+    upgraded = 0
+    queued = 0
+    failed = 0
+    checked = 0
+    errors: list[dict] = []
+    for mid, title in records:
+        if _stop.is_set():
+            break
+        checked += 1
+        try:
+            res = sync_manga(mid)
+            added += int(res.get("added") or 0)
+            upgraded += int(res.get("upgraded") or 0)
+            queued += int(res.get("queued") or 0)
+            if res.get("added"):
+                logger.info("sync_all: %s -> +%d chapters (%d queued)", mid, res["added"], res.get("queued", 0))
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            message = friendly_error(exc)
+            logger.warning("sync_all: sync failed for %s: %s", mid, exc)
+            errors.append({"manga_id": mid, "title": title, "error": message[:300]})
+            try:
+                with session_scope() as s:
+                    manga = s.get(models.Manga, mid)
+                    if manga is not None:
+                        manga.last_checked_at = models.utcnow()
+                        manga.last_error = str(exc)[:500]
+            except Exception:  # noqa: BLE001
+                pass
+    return {
+        "checked": checked,
+        "added": added,
+        "upgraded": upgraded,
+        "queued": queued,
+        "failed": failed,
+        "errors": errors[:10],
+    }
+
+
+def cron_poll() -> dict:
+    """External scheduler entry point: sync, then nudge the worker to process queued jobs."""
+    result = sync_all()
+    _wake.set()
     return result
 
 
@@ -1419,30 +1862,11 @@ def _watcher_loop() -> None:
         interval = max(120.0, minutes * 60.0)
         if _stop.wait(interval):
             break
+        logger.info("watcher: checking library")
         try:
-            with session_scope() as s:
-                manga_ids = list(s.scalars(select(models.Manga.id)))
+            sync_all()
         except Exception:  # noqa: BLE001
-            logger.exception("watcher: could not list library")
-            continue
-        logger.info("watcher: checking %d manga", len(manga_ids))
-        for mid in manga_ids:
-            if _stop.is_set():
-                break
-            try:
-                res = sync_manga(mid)
-                if res.get("added"):
-                    logger.info("watcher: %s -> +%d chapters (%d queued)", mid, res["added"], res.get("queued", 0))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("watcher: sync failed for %s: %s", mid, exc)
-                try:
-                    with session_scope() as s:
-                        manga = s.get(models.Manga, mid)
-                        if manga is not None:
-                            manga.last_checked_at = models.utcnow()
-                            manga.last_error = str(exc)[:500]
-                except Exception:  # noqa: BLE001
-                    pass
+            logger.exception("watcher: sync failed")
     logger.info("watcher stopped")
 
 
@@ -1453,6 +1877,8 @@ def import_more_chapters(manga_id: str, count: int = 50) -> dict:
         manga = s.get(models.Manga, manga_id)
         if manga is None:
             raise ValueError("manga not found")
+        if _manga_source(manga) == "asq":
+            return _import_more_asq(manga_id, count)
         existing_keys = set(
             s.scalars(select(models.Chapter.number_key).where(models.Chapter.manga_id == manga_id))
         )
@@ -1597,6 +2023,7 @@ def cleanup_originals(keep_recent: int = 5) -> dict:
         import shutil
 
         shutil.rmtree(orig_dir, ignore_errors=True)
+        blobstore.delete_prefix(f"chapters/{cid}/orig")
         freed += size
         removed += 1
     return {"chapters_cleaned": removed, "freed_bytes": freed}

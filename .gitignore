@@ -9,3 +9,4 @@ data/
 android/build/
 *.dex
 *.class
+*.idsig

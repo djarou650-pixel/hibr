@@ -1,25 +1,23 @@
-ملفات الإصدار:
-- D:\manga-flow\hibr.apk : لتثبيت مباشر على Android (موقّع v1/v2/v3).
-- D:\manga-flow\hibr.aab : حزمة Android App Bundle موقّعة للرفع على Google Play.
+# حِبْر Android — بناء التطبيق
 
-الـ APK يحتوي على ملفات الواجهة (index.html، app.js، styles.css، manifest.webmanifest، sw.js، الأيقونات) داخل مجلد assets، ويُحمّلها من متصفح WebView.
+الطبقات البرمجية هي خلفية بسيطة: `HibrActivity` يفتح ملف `index.html` من ملفات `android/assets/` المقنّنة داخل الـ APK، ويفرض طلبات من `https://appassets.androidplatform.net/` عبر `shouldInterceptRequest` (وهذا يعطي الصفحة منشأ آمنًا، فيمكّن IndexedDB وlocalStorage للقراءة دون اتصال). الـ WebView يتصل بواجهة `window.HibrAndroid` (إشعارات) وعبر `window.HIBR_API_BASE` يحمي توجيه الـ API إلى الخادم (`https://hibr.onrender.com`).
 
-عنوان الخادم (للطلبات إلى الـ API) هو: https://hibr.onrender.com
-(تم ضبطه في app.js عبر متغير HIBR_API_BASE من index.html).
+المرجعية:
+- Keystore: `android\hibr.keystore` (alias: hibr, كلمة المرور: android — لا تنسَه عند البناء).
 
-ملاحظة: إذا غيّر عنوان الخادم لاحقًا، عدّل متغير HIBR_API_BASE في
-D:\manga-flow\android\assets\index.html ثم أعد بناء APK/AAB.
+أوامر البناء (من جذر المشروع):
 
-مفتاح التوقيع: D:\manga-flow\android\hibr.keystore (alias: hibr، كلمة المرور: android).
-احتفظ بهذا الملف؛ ستحتاجه لتوقيع أي تحديث مستقبلي على Google Play.
+```powershell
+# بعد تعديل frontend/ أو android/ -> انسخ الواجهة إلى android/assets ثم أعد البناء
+.\.venv\Scripts\python.exe android\sync_assets.py
+$env:JAVA_HOME = "C:\Program Files\Microsoft\jdk-17.0.20.8-hotspot"
+.\.venv\Scripts\python.exe android\build.py
+```
 
-بناء AAB (يتطلب JDK 17 + bundletool):
-1) aapt2 link --proto-format -o build\proto-base.apk --manifest AndroidManifest.xml -I <android-36\android.jar> --min-sdk-version 21 --target-sdk-version 36 --version-code 1 --version-name 1.0 -A assets build\compiled.zip
-2) فك ضغط proto-base.apk إلى build\proto-module ثم:
-   - انقل AndroidManifest.xml إلى manifest\AndroidManifest.xml
-   - أضف dex\classes.dex (من d8) و resources.pb و assets\
-3) اضغط محتويات proto-module إلى base.zip (المسارات في جذر الأرشيف)
-4) java -jar bundletool.jar build-bundle --modules=base.zip --output=hibr.aab
-5) jarsigner -keystore hibr.keystore -storepass android -keypass android hibr.aab hibr
+- `hibr.apk` في جذر المشروع (موجّه للـ WebView).
+- `hibr.aab` للـ Google Play.
+- الدوال: `android\sync_assets.py` (نسخ الواجهة إلى `android\assets`), `android\make_icons.py` (أيقونات PWA والـ Android Launcher من خط Amiri)، `android\build.py` (البناء الكامل: aapt2 + javac + d8 + zipalign + apksigner + bundletool).
 
-لتثبيت APK على Android: فعّل تثبيت مصادر غير معروفة، ثم انقل الملف إلى الجهاز وانقر عليه.
+ملاحظات:
+- ملفات الواجهة تُنسخ إلى `android/assets/` بعد أي تغيير في `frontend/`؛ النسخة الذكية تضيف `<script>window.HIBR_API_BASE = "https://hibr.onrender.com"; window.HIBR_NO_SW = true;</script>` قبل ملف `app.js`.
+- التطبيق يطلب إذن الإشعارات (`POST_NOTIFICATIONS`) على أندرويد 13+، ويصنع قناة `hibr-updates`.

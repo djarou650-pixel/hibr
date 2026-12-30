@@ -1,0 +1,13 @@
+name: Hibr cron poll
+
+on:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Poll the hosted Hibr backend
+        run: curl -fsS "https://hibr.onrender.com/api/cron/poll?token=${{ secrets.HIBR_CRON_TOKEN }}" || exit 0

@@ -1,29 +1,54 @@
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from .config import DATABASE_URL, ensure_dirs
 
+logger = logging.getLogger("hibr.database")
+
 ensure_dirs()
 
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False, "timeout": 30},
-    future=True,
-)
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
 
-@event.listens_for(engine, "connect")
-def _set_sqlite_pragma(dbapi_connection, _connection_record):
-    cursor = dbapi_connection.cursor()
-    try:
-        cursor.execute("PRAGMA journal_mode=WAL")
-        cursor.execute("PRAGMA foreign_keys=ON")
-    finally:
-        cursor.close()
+def _normalize_url(url: str) -> str:
+    """Accept the plain postgres:// URLs that hosting panels hand out."""
+    if url.startswith("postgres://"):
+        return "postgresql+psycopg://" + url[len("postgres://") :]
+    if url.startswith("postgresql://"):
+        return "postgresql+psycopg://" + url[len("postgresql://") :]
+    return url
+
+
+if IS_SQLITE:
+    engine = create_engine(
+        DATABASE_URL,
+        connect_args={"check_same_thread": False, "timeout": 30},
+        future=True,
+    )
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
+
+else:
+    # PostgreSQL (Render Postgres, Neon, Supabase, ...) keeps the library alive
+    # across restarts of ephemeral hosts. Requires `psycopg[binary]`.
+    engine = create_engine(
+        _normalize_url(DATABASE_URL),
+        pool_pre_ping=True,
+        pool_recycle=300,
+        future=True,
+    )
 
 
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
@@ -34,17 +59,29 @@ class Base(DeclarativeBase):
 
 
 def run_migrations() -> None:
-    """Additive, idempotent SQLite migrations for columns added after first release."""
+    """Additive, idempotent migrations for columns added after first release."""
     migrations = [
         ("chapters", "last_read_at", "DATETIME"),
         ("jobs", "priority", "INTEGER NOT NULL DEFAULT 0"),
         ("pages", "error", "TEXT"),
+        ("manga", "source", "VARCHAR(32) NOT NULL DEFAULT 'mangadex'"),
     ]
-    with engine.begin() as conn:
-        for table, column, ddl in migrations:
-            cols = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
-            if cols and column not in cols:
-                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    for table, column, ddl in migrations:
+        if table not in tables:
+            continue
+        cols = {c["name"] for c in inspector.get_columns(table)}
+        if column in cols:
+            continue
+        col_ddl = ddl if IS_SQLITE else ddl.replace("DATETIME", "TIMESTAMP")
+        try:
+            with engine.begin() as conn:
+                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {col_ddl}")
+            logger.info("migration: added %s.%s", table, column)
+        except Exception:  # noqa: BLE001
+            # Another worker may have added it concurrently.
+            logger.warning("migration skipped for %s.%s", table, column, exc_info=True)
 
 
 @contextmanager

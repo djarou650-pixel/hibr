@@ -32,7 +32,7 @@ from PIL import Image, ImageDraw, ImageFont  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 
 from app import config as app_config  # noqa: E402
-from app import glossary, models, pipeline, translator  # noqa: E402
+from app import asq, blobstore, glossary, models, pipeline, translator  # noqa: E402
 from app.database import Base, engine, run_migrations, session_scope  # noqa: E402
 
 Base.metadata.create_all(engine)
@@ -1002,6 +1002,768 @@ class ApiTests(unittest.TestCase):
         data = r.json()
         self.assertIn("supported", data)
         self.assertIn("enabled", data)
+
+    # ---- features added with the 2.x pack: sources, notifications, cron, PIN ----
+
+    def test_settings_reports_new_capabilities(self):
+        data = self.client.get("/api/settings").json()
+        self.assertEqual(data["storage_backend"], "sqlite")
+        self.assertIsInstance(data["blob_persistence"], bool)
+        self.assertIsInstance(data["cron_configured"], bool)
+        self.assertIsInstance(data["pin_required"], bool)
+        self.assertEqual({s["key"] for s in data["sources"]}, {"mangadex", "asq"})
+
+    def test_search_asq_source(self):
+        fake = {
+            "id": "asq:one-piece",
+            "title": "One Piece",
+            "title_ar": None,
+            "description": "",
+            "cover_remote": "https://3asq.online/wp-content/uploads/2019/04/c.jpg",
+            "cover_url": "https://3asq.online/manga/one-piece/",
+            "year": None,
+            "status": None,
+            "tags": [],
+            "original_language": "ja",
+            "available_languages": ["ar"],
+            "source": "asq",
+        }
+        with mock.patch.object(asq, "search", return_value=[dict(fake)]) as m:
+            r = self.client.get("/api/search", params={"q": "ون بيس", "source": "asq"})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["source"], "asq")
+        item = body["results"][0]
+        self.assertEqual(item["source"], "asq")
+        self.assertFalse(item["in_library"])
+        self.assertEqual(item["cover_url"], "/api/covers/asq:one-piece")
+        m.assert_called_once_with("ون بيس")
+
+        with mock.patch.object(asq, "browse", return_value=[dict(fake, id="asq:bleach")]) as mb:
+            r = self.client.get("/api/search", params={"source": "asq"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["results"][0]["id"], "asq:bleach")
+        mb.assert_called_once_with(limit=20)
+
+        with mock.patch.object(asq, "search", side_effect=asq.AsqError("الموقع لا يستجيب")):
+            r = self.client.get("/api/search", params={"q": "x", "source": "asq"})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("لا يستجيب", r.json()["detail"])
+
+    def test_library_add_asq_normalizes_slug(self):
+        def fake_add(manga_id, auto_translate=None):
+            add_manga(manga_id, title="One Piece", title_ar="ون بيس", source="asq")
+            return {"added": 0, "queued": 0, "upgraded": 0, "chapter_ids": [], "initial": True}
+
+        with mock.patch.object(pipeline, "add_to_library", side_effect=fake_add) as m:
+            r = self.client.post("/api/library", json={"manga_id": "one-piece", "source": "asq"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(m.call_args[0][0], "asq:one-piece")
+        body = r.json()
+        self.assertEqual(body["id"], "asq:one-piece")
+        self.assertEqual(body["source"], "asq")
+        self.assertEqual(body["sync_result"]["added"], 0)
+
+        with mock.patch.object(pipeline, "add_to_library", side_effect=asq.AsqError("تعذّر الاتصال بموقع العاشق")):
+            r = self.client.post("/api/library", json={"manga_id": "asq:bad", "auto_translate": False})
+        self.assertEqual(r.status_code, 502)
+        self.assertIn("العاشق", r.json()["detail"])
+
+    def test_import_library_batch(self):
+        def fake_add(manga_id, auto_translate=None):
+            add_manga(manga_id, title="Imported " + manga_id.split(":")[-1], source="asq" if manga_id.startswith("asq:") else "mangadex")
+            return {"added": 3, "queued": 1, "upgraded": 0, "chapter_ids": [], "initial": True}
+
+        items = [
+            "https://3asq.online/manga/one-piece/",
+            "https://mangadex.org/title/" + MANGA_B,
+            "not a link",
+            "asq:one-piece",
+        ]
+        with mock.patch.object(pipeline, "add_to_library", side_effect=fake_add) as m:
+            r = self.client.post("/api/library/import", json={"items": items})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertEqual(body["imported"], 2)
+        self.assertEqual(body["existing"], 1)
+        self.assertEqual([x["status"] for x in body["results"]], ["imported", "imported", "error", "exists"])
+        self.assertEqual(body["results"][0]["id"], "asq:one-piece")
+        self.assertEqual(body["results"][0]["added"], 3)
+        self.assertEqual(body["results"][1]["id"], MANGA_B)
+        self.assertEqual(body["results"][2]["error"], "رابط أو معرّف غير صالح")
+        self.assertEqual(body["results"][3]["title"], "Imported one-piece")
+        self.assertEqual(m.call_count, 2)
+
+        r = self.client.post("/api/library/import", json={"items": []})
+        self.assertEqual(r.status_code, 400)
+        r = self.client.post("/api/library/import", json={"items": ["https://example.com/not-manga"]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["results"][0]["status"], "error")
+        self.assertEqual(r.json()["imported"], 0)
+
+    def test_asq_chapter_detail_and_library_source(self):
+        add_manga("asq:one-piece", title="One Piece", title_ar="ون بيس", source="asq")
+        ch = add_chapter(
+            "asq:one-piece", "1", language="ar", source_id="asq:one-piece:01",
+            source_base_url="https://3asq.online/manga/one-piece/01/", pages_count=0,
+            status="ready", is_translated=True,
+        )
+        urls = [f"https://3asq.online/wp-content/uploads/WP-manga/data/x/{i:03d}.jpg" for i in range(4)]
+        with mock.patch.object(asq, "get_chapter_pages", return_value=urls) as gcp:
+            r = self.client.get(f"/api/chapters/{ch}")
+        self.assertEqual(r.status_code, 200, r.text)
+        data = r.json()
+        self.assertEqual(data["pages_count"], 4)
+        self.assertEqual(data["manga"]["source"], "asq")
+        self.assertEqual(data["manga"]["title_ar"], "ون بيس")
+        gcp.assert_called_once_with("https://3asq.online/manga/one-piece/01/")
+        with session_scope() as s:
+            self.assertEqual(s.get(models.Chapter, ch).pages_count, 4)
+
+        items = self.client.get("/api/library").json()["items"]
+        self.assertEqual(items[0]["source"], "asq")
+
+        # A second call no longer needs the network (the page count is cached).
+        with mock.patch.object(asq, "get_chapter_pages", side_effect=AssertionError("cached")):
+            r = self.client.get(f"/api/chapters/{ch}")
+        self.assertEqual(r.json()["pages_count"], 4)
+
+    def test_asq_cover_fetch_and_cache(self):
+        info = {"title": "One Piece", "cover_remote": "https://3asq.online/wp-content/uploads/c.jpg"}
+
+        def fake_cover(remote, dest):
+            self.assertEqual(remote, info["cover_remote"])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"\xff\xd8\xff" + b"cover-bytes" * 40)
+            return True
+
+        cover_path = app_config.COVERS_DIR / "asq_cover-test.jpg"
+        if cover_path.exists():
+            cover_path.unlink()
+        try:
+            with mock.patch.object(asq, "get_manga", return_value=info) as gm, mock.patch.object(
+                asq, "fetch_cover", side_effect=fake_cover
+            ) as fc:
+                r = self.client.get("/api/covers/asq:cover-test")
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.content.startswith(b"\xff\xd8\xff"))
+            self.assertEqual(r.headers["content-type"], "image/jpeg")
+            gm.assert_called_once_with("asq:cover-test")
+            fc.assert_called_once()
+            # Second request is served from the local cache without touching the network.
+            with mock.patch.object(asq, "get_manga", side_effect=AssertionError("should not refetch")):
+                r2 = self.client.get("/api/covers/asq:cover-test")
+            self.assertEqual(r2.status_code, 200)
+
+            r = self.client.get("/api/covers/not-a-valid-id")
+            self.assertEqual(r.status_code, 404)
+        finally:
+            if cover_path.exists():
+                cover_path.unlink()
+
+    def test_notification_endpoints(self):
+        pipeline.notify("new_chapter", "فصول جديدة", "فصل 12", manga_id=MANGA_A)
+        pipeline.notify("translation_done", "اكتملت الترجمة", "الفصل 3", manga_id=MANGA_A, chapter_id=9)
+        r = self.client.get("/api/notifications")
+        self.assertEqual(r.status_code, 200)
+        data = r.json()
+        self.assertEqual(data["unread"], 2)
+        self.assertEqual(len(data["items"]), 2)
+        newest_id = data["items"][0]["id"]
+
+        r = self.client.post("/api/notifications/read", json={"ids": [newest_id]})
+        self.assertEqual(r.status_code, 200, r.text)
+        body = r.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["changed"], 1)
+        self.assertEqual(body["unread"], 1)
+
+        r = self.client.post("/api/notifications/read", json={"all": True})
+        self.assertEqual(r.json()["unread"], 0)
+
+        r = self.client.get("/api/notifications", params={"limit": 1})
+        self.assertEqual(len(r.json()["items"]), 1)
+
+    def test_cron_poll_token(self):
+        with mock.patch.dict(os.environ, {"HIBR_CRON_TOKEN": ""}):
+            r = self.client.get("/api/cron/poll")
+        self.assertEqual(r.status_code, 404)
+
+        with mock.patch.dict(os.environ, {"HIBR_CRON_TOKEN": "s3cret"}):
+            self.assertEqual(self.client.get("/api/cron/poll", params={"token": "wrong"}).status_code, 401)
+            self.assertEqual(self.client.get("/api/cron/poll").status_code, 401)
+            fake_result = {"checked": 2, "added": 1, "upgraded": 0, "queued": 0, "failed": 0, "errors": []}
+            with mock.patch.object(pipeline, "cron_poll", return_value=fake_result) as cp:
+                r = self.client.get("/api/cron/poll", params={"token": "s3cret"})
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["checked"], 2)
+                self.assertTrue(r.json()["ok"])
+                cp.assert_called_once()
+                r2 = self.client.post("/api/cron/poll", headers={"X-Hibr-Cron-Token": "s3cret"})
+                self.assertEqual(r2.status_code, 200)
+
+    def test_access_pin_guard(self):
+        with mock.patch.dict(os.environ, {"HIBR_ACCESS_PIN": "2468"}):
+            r = self.client.get("/api/library")
+            self.assertEqual(r.status_code, 401)
+            self.assertTrue(r.json()["pin_required"])
+            self.assertEqual(r.headers.get("access-control-allow-origin"), "*")
+
+            self.assertEqual(self.client.get("/api/library", headers={"X-Hibr-Pin": "0000"}).status_code, 401)
+            self.assertEqual(self.client.get("/api/library", headers={"X-Hibr-Pin": "2468"}).status_code, 200)
+            self.assertEqual(self.client.get("/api/library", params={"pin": "2468"}).status_code, 200)
+            # Health checks and the external scheduler stay reachable without the PIN.
+            self.assertEqual(self.client.get("/api/health").status_code, 200)
+            self.assertEqual(self.client.get("/api/settings").status_code, 401)
+
+    def test_llm_test_endpoint(self):
+        r = self.client.post("/api/llm/test", json={})
+        self.assertEqual(r.status_code, 400)  # default base URL has no model configured
+
+        with mock.patch.object(translator, "_llm_batch", return_value=["صباح الخير!"]) as lb:
+            r = self.client.post(
+                "/api/llm/test",
+                json={
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "model": "gemini-2.5-flash",
+                    "api_key": "k",
+                },
+            )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), {"ok": True, "sample": "صباح الخير!"})
+        cfg = lb.call_args.kwargs["config"]
+        self.assertEqual(cfg["model"], "gemini-2.5-flash")
+        self.assertEqual(cfg["api_key"], "k")
+
+        with mock.patch.object(translator, "_llm_batch", side_effect=RuntimeError("401 Unauthorized")):
+            r = self.client.post("/api/llm/test", json={"model": "x"})
+        self.assertEqual(r.status_code, 502)
+
+    def test_privacy_page(self):
+        r = self.client.get("/privacy")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("text/html", r.headers["content-type"])
+        self.assertIn("سياسة الخصوصية", r.text)
+
+
+class AsqParserTests(unittest.TestCase):
+    def test_ids_and_slugs(self):
+        self.assertTrue(asq.is_asq_id("asq:one-piece"))
+        self.assertFalse(asq.is_asq_id(MANGA_A))
+        self.assertEqual(asq.slug_of("https://3asq.online/manga/one-piece/"), "one-piece")
+        self.assertEqual(asq.slug_of("asq:one-piece"), "one-piece")
+        self.assertEqual(asq.slug_of("https://3asq.online/manga/one-piece/ch-1/"), "one-piece")
+        with self.assertRaises(asq.AsqError):
+            asq.slug_of("asq:bad slug/with slash")
+        self.assertTrue(asq.is_asq_chapter("asq:one-piece:01"))
+        self.assertTrue(asq.is_asq_chapter("xyz", "https://3asq.online/manga/one-piece/01/"))
+        self.assertFalse(asq.is_asq_chapter("uuid", None))
+
+    def test_clean_title_strips_site_suffixes(self):
+        self.assertEqual(asq.clean_title("مانجا One Piece مترجمة للعربية على موقع العاشق"), "One Piece")
+        self.assertEqual(asq.clean_title("مانجا بليتش | موقع العاشق"), "بليتش")
+        self.assertEqual(asq.clean_title("  "), "بدون عنوان")
+
+    def test_parse_search(self):
+        payload = {
+            "success": True,
+            "data": [
+                {"title": "One Piece", "url": "https://3asq.online/manga/one-piece/", "type": "Manga"},
+                {"title": "Dup", "url": "https://3asq.online/manga/one-piece/"},
+                {"title": "Other", "url": "https://3asq.online/manga/other-manga/"},
+                {"title": "Bad", "url": "https://3asq.online/genre/action/"},
+                "garbage",
+            ],
+        }
+        items = asq.parse_search(payload)
+        self.assertEqual([i["id"] for i in items], ["asq:one-piece", "asq:other-manga"])
+        self.assertEqual(items[0]["title"], "One Piece")
+        self.assertEqual(items[0]["source"], "asq")
+        self.assertEqual(items[0]["available_languages"], ["ar"])
+        self.assertEqual(items[0]["cover_url"], "/api/covers/asq:one-piece")
+        self.assertEqual(len(asq.parse_search(payload, limit=1)), 1)
+        self.assertEqual(asq.parse_search({"success": False, "data": []}), [])
+
+    def test_parse_browse(self):
+        page = """<div class="c-tabs-item__content">
+          <a href="https://3asq.online/manga/one-piece/">One Piece</a>
+          <a href="https://3asq.online/manga/one-piece/">مكرر</a>
+          <a href="https://3asq.online/manga/bleach/">بليتش</a>
+          <a href="https://3asq.online/manga/page/2/">Next</a>
+          <a href="https://3asq.online/manga/"></a>
+        </div>"""
+        items = asq.parse_browse(page)
+        self.assertEqual([i["id"] for i in items], ["asq:one-piece", "asq:bleach"])
+        self.assertEqual(items[1]["title"], "بليتش")
+        self.assertEqual(len(asq.parse_browse(page, limit=1)), 1)
+
+    def test_parse_manga_page(self):
+        page = """<html><head><title>مانجا One Piece مترجمة للعربية على موقع العاشق</title>
+        <meta property="og:image" content="https://3asq.online/wp-content/uploads/2019/04/v1-1.jpg" />
+        <meta name="description" content="قصة القرصان لوفي" /></head><body>
+        <h5>أسماء أخرى</h5></div><div class="summary-content">ون بيس</div>
+        <h5>سنة الإصدار</h5><div class="summary-content"><a href="#">1997</a></div>
+        <h5>الحالة</h5><div class="summary-content">مستمرة</div>
+        <div class="genres-content"><a href="/manga-genre/100/">100%</a>, <a href="/manga-genre/3asq/">3asq</a>,
+        <a href="/g1">أكشن</a>, <a href="/g2">مغامرة</a>, <a href="/g3">أكشن</a></div>
+        </body></html>"""
+        info = asq.parse_manga_page(page, "one-piece")
+        self.assertEqual(info["id"], "asq:one-piece")
+        self.assertEqual(info["title"], "One Piece")
+        self.assertEqual(info["title_ar"], "ون بيس")
+        self.assertEqual(info["year"], 1997)
+        self.assertEqual(info["status"], "ongoing")
+        self.assertEqual(info["cover_remote"], "https://3asq.online/wp-content/uploads/2019/04/v1-1.jpg")
+        self.assertEqual(info["description"], "قصة القرصان لوفي")
+        self.assertEqual(info["tags"], ["أكشن", "مغامرة"])
+        self.assertEqual(info["source"], "asq")
+
+    def test_parse_chapters(self):
+        fragment = """<ul class="main version-chap no-volumn">
+          <li class="wp-manga-chapter"><a href="https://3asq.online/manga/one-piece/1098/">1098 - المعركة الأخيرة</a></li>
+          <li class="wp-manga-chapter "><a href="https://3asq.online/manga/one-piece/1097-5/">1097.5</a></li>
+          <li class="wp-manga-chapter"><a href="https://3asq.online/manga/one-piece/1097/">1097 - عنوان</a></li>
+          <li class="wp-manga-chapter"><a href="https://3asq.online/manga/one-piece/1098/">1098 - مكرر</a></li>
+        </ul>"""
+        items = asq.parse_chapters(fragment, "one-piece")
+        self.assertEqual([i["number"] for i in items], ["1098", "1097.5", "1097"])
+        self.assertEqual(items[0]["title"], "المعركة الأخيرة")
+        self.assertEqual(items[0]["source_id"], "asq:one-piece:1098")
+        self.assertEqual(items[0]["language"], "ar")
+        self.assertEqual(items[0]["number_key"], "1098")
+        self.assertIsNone(items[1]["title"])
+        self.assertEqual(items[0]["source_base_url"], "https://3asq.online/manga/one-piece/1098/")
+        self.assertEqual(items[0]["group_name"], "العاشق")
+
+    def test_parse_chapter_images(self):
+        page = """<div class="reading-content"><div class="page-break">
+          <img id="image-0" src="https://3asq.online/wp-content/uploads/WP-manga/data/manga_x/abc/01.jpg" class="wp-manga-chapter-img" data-src="https://3asq.online/wp-content/uploads/WP-manga/data/manga_x/abc/001.jpg" alt="">
+          <img src="data:image/gif;base64,AAAA" class="wp-manga-chapter-img" data-src="https://3asq.online/wp-content/uploads/WP-manga/data/manga_x/abc/002.jpg">
+          <img class="wp-manga-chapter-img" data-lazy-src="https://3asq.online/wp-content/uploads/WP-manga/data/manga_x/abc/003.png">
+          <img class="wp-manga-chapter-img" data-src="https://3asq.online/wp-content/uploads/WP-manga/data/manga_x/abc/002.jpg">
+          <img class="other" data-src="https://example.com/ad.jpg">
+        </div></div>"""
+        urls = asq.parse_chapter_images(page)
+        self.assertEqual(
+            urls,
+            [
+                "https://3asq.online/wp-content/uploads/WP-manga/data/manga_x/abc/001.jpg",
+                "https://3asq.online/wp-content/uploads/WP-manga/data/manga_x/abc/002.jpg",
+                "https://3asq.online/wp-content/uploads/WP-manga/data/manga_x/abc/003.png",
+            ],
+        )
+
+    def test_search_and_chapters_http_calls(self):
+        calls = []
+
+        class FakeResp:
+            def __init__(self, text="", payload=None):
+                self.status_code = 200
+                self.text = text
+                self._payload = payload
+
+            def json(self):
+                if self._payload is None:
+                    raise ValueError("no json")
+                return self._payload
+
+        class FakeClient:
+            def __init__(self, **kw):
+                calls.append(("open", kw))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, url, data=None, **kw):
+                calls.append(("post", url, data))
+                if url.endswith("/ajax/chapters/?t=1"):
+                    return FakeResp(
+                        text='<li class="wp-manga-chapter"><a href="https://3asq.online/manga/one-piece/01/">01</a></li>'
+                    )
+                return FakeResp(
+                    payload={
+                        "success": True,
+                        "data": [{"title": "One Piece", "url": "https://3asq.online/manga/one-piece/"}],
+                    }
+                )
+
+        with mock.patch.object(asq, "_client", side_effect=lambda **kw: FakeClient(**kw)):
+            found = asq.search("one piece")
+            chaps = asq.get_chapters("asq:one-piece")
+        self.assertEqual(found[0]["id"], "asq:one-piece")
+        self.assertEqual(chaps[0]["source_id"], "asq:one-piece:01")
+        posts = [c for c in calls if c[0] == "post"]
+        self.assertEqual(posts[0][1], asq.BASE_URL + "/wp-admin/admin-ajax.php")
+        self.assertEqual(posts[0][2], {"action": "wp-manga-search-manga", "title": "one piece"})
+        self.assertEqual(posts[1][1], asq.BASE_URL + "/manga/one-piece/ajax/chapters/?t=1")
+        client_kwargs = [c[1] for c in calls if c[0] == "open"]
+        self.assertEqual(len(client_kwargs), 2)
+        self.assertTrue(all(kw.get("ajax") is True for kw in client_kwargs))
+        self.assertEqual(client_kwargs[0].get("referer"), asq.BASE_URL + "/")
+        self.assertEqual(client_kwargs[1].get("referer"), asq.BASE_URL + "/manga/one-piece/")
+
+        # A non-200 answer becomes a friendly AsqError.
+        class BadClient(FakeClient):
+            def post(self, url, data=None, **kw):
+                resp = FakeResp()
+                resp.status_code = 503
+                return resp
+
+        with mock.patch.object(asq, "_client", side_effect=lambda **kw: BadClient(**kw)):
+            with self.assertRaises(asq.AsqError):
+                asq.get_chapters("asq:one-piece")
+
+    def test_download_file_rejects_html(self):
+        class StreamResp:
+            status_code = 200
+            headers = {"content-type": "text/html; charset=utf-8"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def iter_bytes(self, chunk_size=65536):
+                yield b"<html>blocked</html>"
+
+        class FakeClient:
+            def __init__(self, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def stream(self, method, url):
+                return StreamResp()
+
+        dest = app_config.COVERS_DIR / "_asq_dl_test.jpg"
+        if dest.exists():
+            dest.unlink()
+        with mock.patch.object(asq, "_client", side_effect=lambda **kw: FakeClient(**kw)), mock.patch.object(
+            asq.time, "sleep", lambda *_: None
+        ):
+            with self.assertRaises(asq.AsqError):
+                asq.download_file("https://3asq.online/x.jpg", dest, retries=1)
+        self.assertFalse(dest.exists())
+
+
+def _asq_chapter(number, slug, title=None, slug_manga="one-piece"):
+    return {
+        "source_id": f"asq:{slug_manga}:{slug}",
+        "number": number,
+        "number_key": number,
+        "title": title,
+        "volume": None,
+        "language": "ar",
+        "pages": 0,
+        "publish_at": None,
+        "group_name": "العاشق",
+        "external_url": None,
+        "source_base_url": f"https://3asq.online/manga/{slug_manga}/{slug}/",
+    }
+
+
+class AsqPipelineTests(unittest.TestCase):
+    def setUp(self):
+        reset_database()
+
+    def test_add_asq_manga_and_sync_new_chapters(self):
+        info = {
+            "id": "asq:one-piece",
+            "title": "One Piece",
+            "title_ar": "ون بيس",
+            "description": "قصة",
+            "cover_remote": "https://3asq.online/wp-content/uploads/cover.jpg",
+            "year": 1997,
+            "status": "ongoing",
+            "tags": ["أكشن"],
+            "original_language": "ja",
+            "available_languages": ["ar"],
+            "source": "asq",
+        }
+
+        def fake_cover(remote, dest):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"\xff\xd8\xff" + b"0" * 600)
+            return True
+
+        feed = [_asq_chapter("1", "01", "البداية"), _asq_chapter("2", "02"), _asq_chapter("3", "03")]
+        with mock.patch.object(asq, "get_manga", return_value=info), mock.patch.object(
+            asq, "fetch_cover", side_effect=fake_cover
+        ), mock.patch.object(asq, "get_chapters", return_value=feed), mock.patch.object(
+            pipeline, "INITIAL_CHAPTER_LIMIT", 2
+        ):
+            result = pipeline.add_to_library("asq:one-piece")
+        self.assertEqual(result["added"], 2)
+        self.assertEqual(result["queued"], 0)
+
+        with session_scope() as s:
+            manga = s.get(models.Manga, "asq:one-piece")
+            self.assertEqual(manga.source, "asq")
+            self.assertEqual(manga.title, "One Piece")
+            self.assertEqual(manga.title_ar, "ون بيس")
+            self.assertEqual(manga.year, 1997)
+            self.assertTrue(manga.cover_file.endswith("asq_one-piece.jpg"))
+            rows = list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == "asq:one-piece")))
+            # The newest INITIAL_CHAPTER_LIMIT chapters were imported, quietly.
+            self.assertEqual({c.number for c in rows}, {"2", "3"})
+            self.assertTrue(all(c.language == "ar" and c.status == "ready" and c.is_translated for c in rows))
+            self.assertTrue(all(not c.is_new for c in rows))
+            self.assertEqual(list(s.scalars(select(models.Job))), [])
+
+        # A genuinely new Arabic chapter arrives later.
+        feed.append(_asq_chapter("4", "04", "جديد"))
+        with mock.patch.object(asq, "get_chapters", return_value=feed):
+            result = pipeline.sync_manga("asq:one-piece")
+        # Chapter 1 was skipped by the initial window (backfill, not new) and 4 is genuinely new.
+        self.assertEqual(result["added"], 2)
+        self.assertEqual(result["queued"], 0)
+        with session_scope() as s:
+            rows = {
+                c.number: c
+                for c in s.scalars(select(models.Chapter).where(models.Chapter.manga_id == "asq:one-piece"))
+            }
+            self.assertEqual(set(rows), {"1", "2", "3", "4"})
+            self.assertTrue(rows["4"].is_new)
+            self.assertEqual(rows["4"].status, "ready")
+            self.assertEqual(rows["4"].title, "جديد")
+            # Chapter 1 was skipped by the initial window, so it shows up as new here too.
+            self.assertTrue(rows["1"].is_new)
+            self.assertFalse(rows["2"].is_new)
+
+        notifs = pipeline.list_notifications()
+        self.assertEqual(notifs["unread"], 1)
+        self.assertEqual(notifs["items"][0]["kind"], "new_chapter")
+        self.assertIn("عربية", notifs["items"][0]["title"])
+        self.assertIn("ون بيس", notifs["items"][0]["title"])
+
+        # Syncing again adds nothing and sends no extra notification.
+        with mock.patch.object(asq, "get_chapters", return_value=feed):
+            again = pipeline.sync_manga("asq:one-piece")
+        self.assertEqual(again["added"], 0)
+        self.assertEqual(pipeline.list_notifications()["unread"], 1)
+
+    def test_asq_import_more_chapters(self):
+        add_manga("asq:x", title="X", source="asq")
+        add_chapter("asq:x", "5", language="ar", source_id="asq:x:05", pages_count=0, status="ready", is_translated=True)
+        feed = [_asq_chapter("3", "03", slug_manga="x"), _asq_chapter("4", "04", slug_manga="x"),
+                _asq_chapter("5", "05", slug_manga="x"), _asq_chapter("6", "06", slug_manga="x")]
+        with mock.patch.object(asq, "get_chapters", return_value=feed):
+            result = pipeline.import_more_chapters("asq:x", 2)
+        self.assertEqual(result["added"], 2)
+        with session_scope() as s:
+            rows = {c.number: c for c in s.scalars(select(models.Chapter).where(models.Chapter.manga_id == "asq:x"))}
+        self.assertEqual(set(rows), {"3", "4", "5"})
+        self.assertTrue(all(not c.is_new for c in rows.values()))
+        self.assertTrue(all(c.status == "ready" and c.language == "ar" for c in rows.values()))
+
+    def test_arabic_chapter_upgrades_english_one(self):
+        add_manga(MANGA_A, title="Upgrade Me")
+        en = add_chapter(
+            MANGA_A, "10", language="en", status="ready", is_translated=True, pages_count=1, source_id="en-10"
+        )
+        seed_page(en, 0)
+        ar_file = app_config.CHAPTERS_DIR / str(en) / "ar" / "000.jpg"
+        ar_file.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (60, 90), "white").save(ar_file)
+        with session_scope() as s:
+            s.add(models.Job(chapter_id=en, status="queued", progress=0, message="في قائمة الانتظار"))
+        with mock.patch.dict(os.environ, {"HIBR_PERSIST_BLOBS": "1"}):
+            blobstore.sync_file(app_config.CHAPTERS_DIR / str(en) / "orig" / "000.jpg")
+            feed = [make_feed_item("en-10", "10", language="en"), make_feed_item("ar-10", "10", language="ar")]
+            with mock.patch.object(pipeline.md, "get_feed", return_value=feed):
+                result = pipeline.sync_manga(MANGA_A)
+
+            self.assertEqual(result["upgraded"], 1)
+            self.assertEqual(result["added"], 0)
+
+            with session_scope() as s:
+                chapter = s.get(models.Chapter, en)
+                self.assertEqual(chapter.language, "ar")
+                self.assertTrue(chapter.is_translated)
+                self.assertEqual(chapter.status, "ready")
+                self.assertEqual(chapter.source_id, "ar-10")
+                self.assertEqual(chapter.pages_count, 10)
+                self.assertIsNone(chapter.error)
+                self.assertEqual(list(s.scalars(select(models.Page).where(models.Page.chapter_id == en))), [])
+                jobs = list(s.scalars(select(models.Job).where(models.Job.chapter_id == en)))
+                self.assertEqual(jobs[0].status, "cancelled")
+                self.assertEqual(len(list(s.scalars(select(models.Blob)))), 0)
+
+            # Old English page files are gone (directory must not be recreated by chapter_dir()).
+            self.assertFalse((app_config.CHAPTERS_DIR / str(en)).exists())
+
+            # Syncing again does nothing (already Arabic).
+            with mock.patch.object(pipeline.md, "get_feed", return_value=feed):
+                again = pipeline.sync_manga(MANGA_A)
+            self.assertEqual(again["upgraded"], 0)
+            self.assertEqual(again["added"], 0)
+        self.assertEqual(pipeline.list_notifications()["unread"], 0)
+
+    def test_asq_chapter_pages_download_serve_and_restore(self):
+        add_manga("asq:billy-bat", title="Billy Bat", source="asq")
+        ch = add_chapter(
+            "asq:billy-bat", "1", language="ar", source_id="asq:billy-bat:01",
+            source_base_url="https://3asq.online/manga/billy-bat/01/", pages_count=0,
+            status="ready", is_translated=True,
+        )
+
+        def fake_download(urls, dest_dir, chapter_url, workers=4):
+            self.assertEqual(len(urls), 2)
+            self.assertEqual(chapter_url, "https://3asq.online/manga/billy-bat/01/")
+            (dest_dir / "orig").mkdir(parents=True, exist_ok=True)
+            for i in range(2):
+                Image.new("RGB", (40, 60), (230, 220, 200)).save(dest_dir / "orig" / f"{i:03d}.jpg")
+            return [("orig/000.jpg", ".jpg"), ("orig/001.jpg", ".jpg")]
+
+        urls = [
+            "https://3asq.online/wp-content/uploads/WP-manga/data/x/000.jpg",
+            "https://3asq.online/wp-content/uploads/WP-manga/data/x/001.jpg",
+        ]
+        with mock.patch.dict(os.environ, {"HIBR_PERSIST_BLOBS": "1"}), mock.patch.object(
+            asq, "get_chapter_pages", return_value=urls
+        ) as gcp, mock.patch.object(asq, "download_chapter_images", side_effect=fake_download):
+            pages = pipeline.ensure_original_pages(ch)
+            self.assertEqual(pages, [(0, "orig/000.jpg"), (1, "orig/001.jpg")])
+            with session_scope() as s:
+                chapter = s.get(models.Chapter, ch)
+                self.assertEqual(chapter.pages_count, 2)
+                rows = list(s.scalars(select(models.Page).where(models.Page.chapter_id == ch)))
+                self.assertEqual({r.index for r in rows}, {0, 1})
+                blob_paths = sorted(s.scalars(select(models.Blob.path)))
+            self.assertEqual(blob_paths, [f"chapters/{ch}/orig/000.jpg", f"chapters/{ch}/orig/001.jpg"])
+
+            path, mime, is_ar = pipeline.page_file_for_serving(ch, 1)
+            self.assertEqual(path, app_config.CHAPTERS_DIR / str(ch) / "orig" / "001.jpg")
+            self.assertEqual(mime, "image/jpeg")
+            self.assertFalse(is_ar)
+            original = path.read_bytes()
+
+            # Losing the ephemeral disk must not lose the pages: they come back from the DB mirror.
+            shutil.rmtree(app_config.CHAPTERS_DIR / str(ch))
+            path2, _mime, _is_ar = pipeline.page_file_for_serving(ch, 1)
+            self.assertTrue(path2.exists())
+            self.assertEqual(path2.read_bytes(), original)
+            # No additional network lookups happened for the cached/restorable pages.
+            self.assertEqual(gcp.call_count, 1)
+
+            # Chapter rows without a base URL still resolve via their asq:<slug>:<chap> id.
+            ch2 = add_chapter(
+                "asq:billy-bat", "2", language="ar", source_id="asq:billy-bat:02",
+                source_base_url=None, pages_count=0, status="ready", is_translated=True,
+            )
+
+            def fake_download2(urls, dest_dir, chapter_url, workers=4):
+                self.assertEqual(chapter_url, "https://3asq.online/manga/billy-bat/02/")
+                (dest_dir / "orig").mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (40, 60), "white").save(dest_dir / "orig" / "000.jpg")
+                return [("orig/000.jpg", ".jpg")]
+
+            with mock.patch.object(asq, "download_chapter_images", side_effect=fake_download2):
+                pipeline.ensure_original_pages(ch2)
+            self.assertEqual(gcp.call_args[0][0], "https://3asq.online/manga/billy-bat/02/")
+
+
+class NotificationAndBlobTests(unittest.TestCase):
+    def setUp(self):
+        reset_database()
+
+    def tearDown(self):
+        shutil.rmtree(app_config.COVERS_DIR / "_blobtest", ignore_errors=True)
+
+    def test_notifications_list_after_mark_and_trim(self):
+        pipeline.notify("new_chapter", "فصول جديدة", "نزل فصل", manga_id=MANGA_A)
+        pipeline.notify("translation_done", "اكتملت الترجمة", "الفصل 1", manga_id=MANGA_A, chapter_id=7)
+        data = pipeline.list_notifications()
+        self.assertEqual(data["unread"], 2)
+        ids = [i["id"] for i in data["items"]]
+        self.assertEqual(len(ids), 2)
+        self.assertGreater(ids[0], ids[1])  # newest first
+        self.assertEqual(data["items"][0]["kind"], "translation_done")
+        self.assertEqual(data["items"][0]["chapter_id"], 7)
+        self.assertTrue(data["items"][0]["created_at"].endswith("Z"))
+
+        after = pipeline.list_notifications(after_id=ids[1])
+        self.assertEqual([i["id"] for i in after["items"]], [ids[0]])
+        self.assertEqual(pipeline.mark_notifications_read(ids=[ids[1]]), 1)
+        self.assertEqual(pipeline.list_notifications()["unread"], 1)
+        self.assertEqual(pipeline.mark_notifications_read(mark_all=True), 1)
+        self.assertEqual(pipeline.list_notifications()["unread"], 0)
+        self.assertEqual(pipeline.mark_notifications_read(ids=[9999]), 0)
+
+        with mock.patch.object(pipeline, "NOTIFICATION_KEEP", 5):
+            for i in range(8):
+                pipeline.notify("new_chapter", f"حدث {i}")
+            with session_scope() as s:
+                count = len(list(s.scalars(select(models.Notification))))
+        self.assertEqual(count, 5)
+
+    def test_translation_failure_records_notification(self):
+        add_manga(MANGA_A, title="Failing Manga")
+        ch = add_chapter(MANGA_A, "4", language="en")
+        pipeline._notify_translation_failed(ch, "فشل التحميل")
+        items = pipeline.list_notifications()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["kind"], "translation_failed")
+        self.assertIn("Failing Manga", items[0]["title"])
+        self.assertIn("4", items[0]["body"])
+        self.assertEqual(items[0]["chapter_id"], ch)
+
+    def test_blobstore_sync_restore_delete_and_prefix(self):
+        folder = app_config.COVERS_DIR / "_blobtest"
+        a = folder / "a.jpg"
+        b = folder / "sub" / "b.jpg"
+        a.parent.mkdir(parents=True, exist_ok=True)
+        b.parent.mkdir(parents=True, exist_ok=True)
+        a.write_bytes(b"A" * 400)
+        b.write_bytes(b"B" * 500)
+        with mock.patch.dict(os.environ, {"HIBR_PERSIST_BLOBS": "0"}):
+            self.assertFalse(blobstore.enabled())
+            blobstore.sync_file(a)
+        with session_scope() as s:
+            self.assertIsNone(s.get(models.Blob, "covers/_blobtest/a.jpg"))
+
+        with mock.patch.dict(os.environ, {"HIBR_PERSIST_BLOBS": "1"}):
+            self.assertTrue(blobstore.enabled())
+            self.assertTrue(blobstore.restore_file(a))  # local file already exists
+            blobstore.sync_file(a)
+            blobstore.sync_file(b)
+            with session_scope() as s:
+                paths = sorted(s.scalars(select(models.Blob.path)))
+            self.assertEqual(paths, ["covers/_blobtest/a.jpg", "covers/_blobtest/sub/b.jpg"])
+
+            a.unlink()
+            b.unlink()
+            self.assertTrue(blobstore.restore_file(a))
+            self.assertEqual(a.read_bytes(), b"A" * 400)
+            self.assertFalse(b.exists())
+            self.assertFalse(blobstore.restore_file(folder / "missing.jpg"))
+
+            blobstore.delete_path(a)
+            a.unlink()
+            self.assertFalse(blobstore.restore_file(a))
+
+            blobstore.delete_prefix("covers/_blobtest")
+            self.assertFalse(blobstore.restore_file(b))
+            with session_scope() as s:
+                self.assertEqual(len(list(s.scalars(select(models.Blob)))), 0)
+
+            big = folder / "big.bin"
+            big.write_bytes(b"x" * (blobstore.MAX_BLOB_BYTES + 1))
+            blobstore.sync_file(big)
+            with session_scope() as s:
+                self.assertIsNone(s.get(models.Blob, "covers/_blobtest/big.bin"))
+
+        with mock.patch.dict(os.environ, {"HIBR_PERSIST_BLOBS": ""}):
+            # SQLite-only local installs keep using the plain filesystem.
+            self.assertFalse(blobstore.enabled())
 
 
 if __name__ == "__main__":

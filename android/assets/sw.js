@@ -1,7 +1,7 @@
 /* Hibr service worker: app-shell offline support.
    API calls and manga pages are never cached here (the backend already stores
    pages locally and manages their cache headers). */
-const CACHE = 'hibr-shell-v2';
+const CACHE = 'hibr-shell-v3';
 const SHELL = [
   '/',
   '/index.html',
@@ -10,6 +10,7 @@ const SHELL = [
   '/manifest.webmanifest',
   '/icon-192.png',
   '/icon-512.png',
+  '/privacy.html',
 ];
 
 self.addEventListener('install', (event) => {

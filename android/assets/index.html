@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Aref+Ruqaa:wght@400;700&family=IBM+Plex+Sans+Arabic:wght@300;400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=5" />
+  <link rel="stylesheet" href="styles.css?v=6" />
 </head>
 <body>
   <!-- Icon sprite -->
@@ -69,6 +69,9 @@
         <button type="button" class="nav-link hidden" id="nav-install" aria-label="تثبيت التطبيق" title="تثبيت حِبْر كتطبيق على جهازك">
           <svg class="icon"><use href="#i-download"></use></svg><span>تثبيت</span>
         </button>
+        <button type="button" class="nav-link" id="nav-notifications" aria-label="الإشعارات" title="الإشعارات">
+          <svg class="icon"><use href="#i-bell"></use></svg><span>الإشعارات</span><em class="nav-badge hidden" id="notif-badge">0</em>
+        </button>
         <button type="button" class="nav-link" id="nav-settings" aria-label="الإعدادات">
           <svg class="icon"><use href="#i-settings"></use></svg><span>الإعدادات</span>
         </button>
@@ -84,7 +87,7 @@
   <noscript>
     <div class="noscript">يحتاج «حِبْر» إلى تفعيل JavaScript للعمل.</div>
   </noscript>
-  <script>window.HIBR_API_BASE = "https://hibr.onrender.com";</script>
-  <script src="app.js?v=5" defer></script>
+  <script>window.HIBR_API_BASE = "https://hibr.onrender.com"; window.HIBR_NO_SW = true;</script>
+  <script src="app.js?v=6" defer></script>
 </body>
 </html>

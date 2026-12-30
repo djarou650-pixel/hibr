@@ -4,7 +4,8 @@
    حِبْر — Hibr frontend (vanilla SPA, RTL)
    ========================================================================== */
 
-const API = '/api';
+const API_BASE = window.HIBR_API_BASE || '';
+const API = API_BASE + '/api';
 
 /* --------------------------------------------------------------------------
    Tiny DOM helpers
@@ -67,8 +68,50 @@ function toast(message, type = 'info') {
   }, type === 'error' ? 5600 : 3800);
 }
 
-async function api(path, { method = 'GET', body } = {}) {
+function getPin() {
+  try {
+    return localStorage.getItem('hibr.pin') || '';
+  } catch {
+    return '';
+  }
+}
+
+function setPin(pin) {
+  try {
+    if (pin) localStorage.setItem('hibr.pin', pin);
+    else localStorage.removeItem('hibr.pin');
+  } catch {
+    /* storage may be unavailable */
+  }
+}
+
+function withPin(url) {
+  const pin = getPin();
+  if (!pin) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'pin=' + encodeURIComponent(pin);
+}
+
+function requestPin(message) {
+  for (let i = 0; i < 3; i++) {
+    let value = null;
+    try {
+      value = window.prompt(message || 'هذا الخادم محمي برمز دخول. أدخل الرمز (PIN):', '');
+    } catch {
+      value = null;
+    }
+    if (value == null) return false;
+    value = value.trim();
+    if (!value) continue;
+    setPin(value);
+    return true;
+  }
+  return false;
+}
+
+async function api(path, { method = 'GET', body } = {}, retried = false) {
   const init = { method, headers: {} };
+  const pin = getPin();
+  if (pin) init.headers['X-Hibr-Pin'] = pin;
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -77,7 +120,9 @@ async function api(path, { method = 'GET', body } = {}) {
   try {
     resp = await fetch(API + path, init);
   } catch {
-    throw new Error('تعذّر الاتصال بالخادم. تأكد من أن تطبيق حِبْر يعمل.');
+    const err = new Error('تعذّر الاتصال بالخادم. تأكد من أن تطبيق حِبْر يعمل.');
+    err.network = true;
+    throw err;
   }
   let data = null;
   try {
@@ -85,11 +130,19 @@ async function api(path, { method = 'GET', body } = {}) {
   } catch {
     /* non-json */
   }
+  if (resp.status === 401 && data && data.pin_required && !retried) {
+    setPin('');
+    if (requestPin(data.detail)) return api(path, { method, body }, true);
+    const pinErr = new Error(data.detail || 'هذا الخادم محمي برمز دخول');
+    pinErr.status = resp.status;
+    throw pinErr;
+  }
   if (!resp.ok) {
     let msg = data && (data.detail || data.message);
     if (msg && typeof msg !== 'string') msg = JSON.stringify(msg);
     const err = new Error(msg || `خطأ غير متوقع (${resp.status})`);
     err.status = resp.status;
+    err.data = data;
     throw err;
   }
   return data;
@@ -171,14 +224,205 @@ function fmtBytes(n) {
   return `${(v / (1024 * 1024 * 1024)).toFixed(2)} غ.ب`;
 }
 
-function notifyUser(title, body) {
+function notifyUser(title, body, opts = {}) {
+  // Inside the Android app use the native notification bridge when present.
+  try {
+    if (window.HibrAndroid && typeof window.HibrAndroid.notify === 'function') {
+      window.HibrAndroid.notify(String(title || 'حِبْر'), String(body || ''));
+      return;
+    }
+  } catch {
+    /* fall back to the browser Notification API */
+  }
   try {
     if ('Notification' in window && Notification.permission === 'granted') {
-      new Notification(title, { body, icon: '/icon-192.png', lang: 'ar', dir: 'rtl' });
+      const n = new Notification(title, { body, icon: '/icon-192.png', lang: 'ar', dir: 'rtl', tag: opts.tag });
+      n.onclick = () => {
+        try { window.focus(); n.close(); } catch { /* */ }
+      };
     }
   } catch {
     /* notifications are best-effort */
   }
+}
+
+/* --------------------------------------------------------------------------
+   Offline chapter store (IndexedDB)
+   Saved pages live on the device and are used by the reader when the server is
+   unreachable (or instantly when available).
+   -------------------------------------------------------------------------- */
+
+const offlineDb = (() => {
+  let dbPromise = null;
+  const pageKey = (chapterId, version, index) => `${Number(chapterId)}|${version}|${index}`;
+
+  function open() {
+    if (!('indexedDB' in window)) return Promise.reject(new Error('التخزين المحلي غير مدعوم'));
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
+      let req;
+      try {
+        req = indexedDB.open('hibr-offline', 1);
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('chapters')) db.createObjectStore('chapters', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('pages')) db.createObjectStore('pages', { keyPath: 'key' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('تعذّر فتح التخزين المحلي'));
+    });
+    dbPromise.catch(() => { dbPromise = null; });
+    return dbPromise;
+  }
+
+  function tx(store, mode, fn) {
+    return open().then((db) => new Promise((resolve, reject) => {
+      let result;
+      try {
+        const t = db.transaction(store, mode);
+        const os = t.objectStore(store);
+        result = fn(os, t);
+        t.oncomplete = () => {
+          try {
+            resolve(result && typeof result === 'object' && 'result' in result ? result.result : result);
+          } catch {
+            resolve(undefined);
+          }
+        };
+        t.onerror = () => reject(t.error || new Error('خطأ في التخزين المحلي'));
+        t.onabort = () => reject(t.error || new Error('أُلغيت عملية التخزين'));
+      } catch (e) {
+        reject(e);
+      }
+    }));
+  }
+
+  return {
+    pageKey,
+    async putChapter(meta) {
+      return tx('chapters', 'readwrite', (os) => os.put(meta));
+    },
+    async getChapter(id) {
+      return tx('chapters', 'readonly', (os) => os.get(Number(id)));
+    },
+    async listChapters() {
+      return tx('chapters', 'readonly', (os) => os.getAll());
+    },
+    async deleteChapter(id) {
+      const cid = Number(id);
+      await tx('pages', 'readwrite', (os) => {
+        try {
+          os.delete(IDBKeyRange.bound(`${cid}|`, `${cid}|\uffff`));
+        } catch {
+          /* ignore range errors */
+        }
+      });
+      return tx('chapters', 'readwrite', (os) => os.delete(cid));
+    },
+    async putPage(chapterId, version, index, blob) {
+      const cid = Number(chapterId);
+      return tx('pages', 'readwrite', (os) => os.put({
+        key: pageKey(cid, version, index), chapterId: cid, version, index, blob, size: blob.size || 0,
+      }));
+    },
+    async getPages(chapterId, version) {
+      const cid = Number(chapterId);
+      return tx('pages', 'readonly', (os) => os.getAll(IDBKeyRange.bound(`${cid}|${version}|`, `${cid}|${version}|\uffff`)));
+    },
+  };
+})();
+
+async function loadOfflineUrls(chapterId) {
+  if (!('indexedDB' in window)) return null;
+  let meta = null;
+  try {
+    meta = await offlineDb.getChapter(chapterId);
+  } catch {
+    meta = null;
+  }
+  if (!meta) return null;
+  const versions = {};
+  const urls = [];
+  for (const v of meta.versions || []) {
+    let rows = [];
+    try {
+      rows = await offlineDb.getPages(chapterId, v);
+    } catch {
+      rows = [];
+    }
+    rows = (rows || []).filter((r) => r && r.blob).sort((a, b) => a.index - b.index);
+    if (!rows.length) continue;
+    const list = [];
+    for (const r of rows) list[r.index] = URL.createObjectURL(r.blob);
+    versions[v] = list;
+    urls.push(...list.filter(Boolean));
+  }
+  if (!urls.length) return null;
+  return { meta, versions, urls };
+}
+
+function attachReaderOffline(reader, offline) {
+  if (reader.offlineUrls && reader.offlineUrls.length) {
+    for (const u of reader.offlineUrls) {
+      try { URL.revokeObjectURL(u); } catch { /* */ }
+    }
+  }
+  reader.offline = offline || null;
+  reader.offlineUrls = offline ? offline.urls : [];
+}
+
+/* --------------------------------------------------------------------------
+   Server notifications (new chapters, finished translations)
+   -------------------------------------------------------------------------- */
+
+const notifState = { unread: 0, polling: false, lastId: 0 };
+
+function updateNotifBadge() {
+  const badge = document.getElementById('notif-badge');
+  if (!badge) return;
+  badge.textContent = notifState.unread > 9 ? '9+' : String(notifState.unread || 0);
+  badge.classList.toggle('hidden', !notifState.unread);
+}
+
+async function pollNotifications() {
+  if (notifState.polling) return;
+  notifState.polling = true;
+  try {
+    let last = 0;
+    try {
+      last = Number(localStorage.getItem('hibr.notif.last') || 0) || 0;
+    } catch {
+      last = 0;
+    }
+    const first = last === 0;
+    const d = await api('/notifications' + (first ? '?limit=20' : `?after_id=${last}`));
+    const items = (d.items || []).slice().sort((a, b) => a.id - b.id);
+    let newest = last;
+    const now = Date.now();
+    for (const it of items) {
+      newest = Math.max(newest, it.id);
+      if (it.id <= last) continue;
+      if (first) {
+        // First run on this device: only announce recent unread events.
+        if (it.read) continue;
+        if (it.created_at && now - new Date(it.created_at).getTime() > 24 * 3600 * 1000) continue;
+      }
+      notifyUser(it.title || 'حِبْر', it.body || '', { tag: `hibr-${it.kind}-${it.id}` });
+    }
+    if (newest > last) {
+      try { localStorage.setItem('hibr.notif.last', String(newest)); } catch { /* */ }
+    }
+    notifState.lastId = newest;
+    notifState.unread = Number(d.unread) || 0;
+    updateNotifBadge();
+  } catch {
+    /* offline or PIN pending: try again next tick */
+  }
+  notifState.polling = false;
 }
 
 function mountModal(modal) {
@@ -234,7 +478,16 @@ const state = {
     filter: 'all',
     sortBy: localStorage.getItem('hibr.sort') || 'recent',
   },
-  search: { q: '', loading: false, results: null, error: null, adding: {}, seq: 0 },
+  search: {
+    q: '',
+    source: localStorage.getItem('hibr.source') === 'asq' ? 'asq' : 'mangadex',
+    resultsSource: 'mangadex',
+    loading: false,
+    results: null,
+    error: null,
+    adding: {},
+    seq: 0,
+  },
   detail: null,
   detailPollTimer: null,
   reader: null,
@@ -294,13 +547,16 @@ function renderLibraryView() {
 }
 
 function renderHero() {
+  const source = state.search.source === 'asq' ? 'asq' : 'mangadex';
+  const isAsq = source === 'asq';
   const input = el('input', {
     type: 'search',
     id: 'search-input',
-    placeholder: 'ابحث عن مانغا بالعنوان… (مثال: One Piece)',
+    placeholder: isAsq ? 'ابحث عن مانغا مترجمة للعربية… (مثال: ون بيس)' : 'ابحث عن مانغا بالعنوان… (مثال: One Piece)',
     autocomplete: 'off',
     'aria-label': 'بحث عن مانغا',
     value: state.search.q || '',
+    oninput: (e) => { state.search.q = e.target.value; },
     onkeydown: (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -309,7 +565,23 @@ function renderHero() {
     },
   });
   const searchBtn = el('button', { class: 'btn btn-primary btn-lg', type: 'button', 'aria-label': 'ابحث', onclick: () => doSearch(input.value) }, icon('search'), el('span', {}, 'ابحث'));
-  const quick = ['One Piece', 'Solo Leveling', 'Berserk', 'Jujutsu Kaisen', 'Fullmetal Alchemist'].map((q) =>
+  const sourceToggle = el('div', { class: 'source-toggle', role: 'tablist', 'aria-label': 'مصدر البحث' },
+    [
+      ['mangadex', 'MangaDex', 'المصدر الرسمي — فصول عربية وإنجليزية'],
+      ['asq', 'العاشق (عربي)', 'ترجمات عربية من موقع العاشق'],
+    ].map(([key, label, title]) => el('button', {
+      type: 'button',
+      role: 'tab',
+      class: 'source-tab' + (source === key ? ' active' : ''),
+      title,
+      'aria-selected': source === key ? 'true' : 'false',
+      onclick: () => setSearchSource(key),
+    }, label))
+  );
+  const quickWords = isAsq
+    ? ['ون بيس', 'هجوم العمالقة', 'قاتل الشياطين', 'ناروتو', 'بليتش']
+    : ['One Piece', 'Solo Leveling', 'Berserk', 'Jujutsu Kaisen', 'Fullmetal Alchemist'];
+  const quick = quickWords.map((q) =>
     el('button', {
       class: 'quick-chip',
       type: 'button',
@@ -325,23 +597,48 @@ function renderHero() {
     { class: 'hero' },
     el('div', { class: 'hero-eyebrow' }, 'قارئ مانغا عربي · يعمل محليًا'),
     el('h1', { class: 'hero-title' }, 'مكتبتك من المانغا، ', el('em', {}, 'تُترجم إليك'), ' تلقائيًا.'),
-    el('p', { class: 'hero-sub' }, 'أضف أي مانغا من MangaDex واترك الباقي علينا: نراقب الفصول الجديدة، نترجم الحوار إلى العربية داخل الفقاعات، ونضعها جاهزة للقراءة.'),
+    el('p', { class: 'hero-sub' }, 'أضف أي مانغا من MangaDex أو من مصدر العاشق العربي واترك الباقي علينا: نراقب الفصول الجديدة، نترجم الحوار إلى العربية داخل الفقاعات، ونضعها جاهزة للقراءة.'),
+    sourceToggle,
     el('div', { class: 'searchbox' }, icon('search', 'search-ico'), input, searchBtn),
     el('div', { class: 'quick-row' }, el('span', {}, 'جرّب:'), quick),
+    isAsq
+      ? el('p', { class: 'source-note' }, 'العاشق (3asq) موقع تجميع ترجمات عربية غير رسمي ولا علاقة له بـ MangaDex. المحتوى مملوك لأصحابه، وتُستخدم الروابط هنا للاستخدام الشخصي فقط؛ إن كنت في بلد لا يسمح بذلك فاكتفِ بـ MangaDex.')
+      : null,
     el('div', { class: 'hero-seal', 'aria-hidden': 'true' }, 'حِبْر')
   );
 }
 
+function setSearchSource(key) {
+  const next = key === 'asq' ? 'asq' : 'mangadex';
+  if (next === state.search.source) return;
+  state.search.source = next;
+  try { localStorage.setItem('hibr.source', next); } catch { /* */ }
+  state.search.seq += 1;
+  state.search.results = null;
+  state.search.error = null;
+  state.search.loading = false;
+  state.search.resultsQuery = '';
+  const hero = document.querySelector('#app .view > .hero');
+  if (hero) hero.replaceWith(renderHero());
+  renderLibraryRegion();
+  if (state.route.name === 'library') {
+    const q = (state.search.q || '').trim();
+    if (q) doSearch(q);
+  }
+}
+
 async function doSearch(q) {
   const seq = ++state.search.seq;
+  const source = state.search.source === 'asq' ? 'asq' : 'mangadex';
   state.search.q = String(q || '').trim();
+  state.search.resultsSource = source;
   state.search.loading = true;
   state.search.error = null;
   state.search.results = null;
   state.search.resultsQuery = state.search.q;
   renderLibraryRegion();
   try {
-    const d = await api('/search?q=' + encodeURIComponent(state.search.q));
+    const d = await api('/search?q=' + encodeURIComponent(state.search.q) + '&source=' + encodeURIComponent(source));
     if (seq !== state.search.seq) return;
     state.search.results = d.results || [];
   } catch (e) {
@@ -453,8 +750,14 @@ function renderLibraryRegion() {
 function renderSearchSection() {
   const s = state.search;
   const wrap = el('section', {});
+  const asqSearch = s.resultsSource === 'asq';
+  const heading = s.loading
+    ? (asqSearch && !s.resultsQuery ? 'جارٍ جلب أحدث إصدارات العاشق…' : 'جارٍ البحث…')
+    : (s.resultsQuery
+      ? `نتائج البحث${asqSearch ? ' في العاشق' : ''} عن «${s.resultsQuery}»`
+      : (asqSearch ? 'أحدث المانغا المترجمة في العاشق' : 'نتائج البحث'));
   const head = el('div', { class: 'section-head' },
-    el('h2', { class: 'section-title' }, s.loading ? 'جارٍ البحث…' : `نتائج البحث${s.resultsQuery ? ` عن «${s.resultsQuery}»` : ''}`,
+    el('h2', { class: 'section-title' }, heading,
       !s.loading && s.results ? el('span', { class: 'section-count' }, `${s.results.length} نتيجة`) : null),
     el('div', { class: 'section-actions' },
       el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: clearSearch }, icon('arrow-right'), 'العودة إلى المكتبة'))
@@ -474,7 +777,8 @@ function renderSearchSection() {
   }
   const results = s.results || [];
   if (!results.length) {
-    wrap.append(el('div', { class: 'empty' }, el('div', { class: 'empty-art' }, '؟'), el('h3', {}, 'لا توجد نتائج'), el('p', {}, 'جرّب كتابة جزء من العنوان أو الاسم بالإنجليزية.')));
+    wrap.append(el('div', { class: 'empty' }, el('div', { class: 'empty-art' }, '؟'), el('h3', {}, 'لا توجد نتائج'),
+      el('p', {}, asqSearch ? 'جرّب اسم المانغا بالعربية أو بالإنجليزية، أو بدّل إلى MangaDex.' : 'جرّب كتابة جزء من العنوان أو الاسم بالإنجليزية.')));
     return wrap;
   }
   const grid = el('div', { class: 'manga-grid' });
@@ -488,8 +792,10 @@ function renderSearchCard(item) {
   const inLib = Boolean(item.in_library);
   const title = displayTitle(item);
   const card = el('article', { class: 'manga-card result-card' });
+  const isArabicSource = item.source === 'asq';
   const cover = el('div', { class: 'cover-wrap' }, coverNode(item),
-    inLib ? el('span', { class: 'badge' }, icon('check'), 'في المكتبة') : null);
+    inLib ? el('span', { class: 'badge' }, icon('check'), 'في المكتبة') : null,
+    isArabicSource ? el('span', { class: 'badge badge-ar' }, 'ترجمة عربية') : null);
 
   let action;
   if (inLib) {
@@ -527,7 +833,7 @@ async function addManga(item) {
   state.search.adding[item.id] = true;
   renderLibraryRegion();
   try {
-    const detail = await api('/library', { method: 'POST', body: { manga_id: item.id } });
+    const detail = await api('/library', { method: 'POST', body: { manga_id: item.id, source: item.source || undefined } });
     item.in_library = true;
     const added = detail.sync_result && detail.sync_result.added;
     toast(added ? `أُضيفت «${displayTitle(detail)}» مع ${added} فصلًا إلى مكتبتك.` : `أُضيفت «${displayTitle(detail)}» إلى المكتبة.`, 'success');
@@ -622,6 +928,7 @@ function renderLibraryGrid(items) {
     });
     const cover = el('div', { class: 'cover-wrap' }, coverNode(item));
     if (item.new_count > 0) cover.append(el('span', { class: 'badge' }, `+${item.new_count} جديد`));
+    if (item.source === 'asq') cover.append(el('span', { class: 'badge badge-ar', title: 'فصول مترجمة للعربية من مصدر العاشق' }, 'ترجمة عربية'));
     if (item.translating) {
       cover.append(el('div', { class: 'cover-progress' },
         el('span', {}, item.translating.status === 'queued' ? `الفصل ${item.translating.number} في الانتظار` : `جارٍ ترجمة الفصل ${item.translating.number}… ${item.translating.progress || 0}%`),
@@ -668,8 +975,12 @@ function renderLibrarySection() {
   const head = el('div', { class: 'section-head' },
     el('h2', { class: 'section-title' }, 'مكتبتك', items.length ? el('span', { class: 'section-count' }, `${items.length} عمل`) : null),
     el('div', { class: 'section-actions' },
+      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'إضافة عدة مانغا دفعة واحدة من روابط MangaDex أو العاشق', onclick: openImportModal }, icon('plus'), 'استيراد دفعة'),
       el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { state.library.items = state.library.items || []; loadLibrary(); } }, icon('sync'), 'تحديث')));
   section.append(head);
+
+  const importNote = state.library.importNote;
+  if (importNote) section.append(el('div', { class: 'error-box warn', style: { marginBottom: '12px' } }, icon('alert'), el('div', {}, importNote)));
 
   if (lib.error) {
     section.append(el('div', { class: 'error-box' }, icon('alert'), el('div', {}, lib.error)));
@@ -776,6 +1087,152 @@ async function removeManga(item) {
   }
 }
 
+function openImportModal() {
+  const ta = el('textarea', {
+    class: 'import-textarea',
+    dir: 'ltr',
+    rows: '7',
+    spellcheck: 'false',
+    placeholder: 'https://mangadex.org/title/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx\nhttps://3asq.online/manga/one-piece/\nأو المعرّفات مباشرة: 6f1e…  /  asq:one-piece',
+    'aria-label': 'روابط المانغا للاستيراد',
+  });
+  const resultBox = el('div', { class: 'import-results hidden' });
+  const startBtn = el('button', { class: 'btn btn-primary', type: 'button' }, icon('plus'), 'ابدأ الاستيراد');
+  startBtn.addEventListener('click', async () => {
+    const items = ta.value.split(/\s+/).map((x) => x.trim()).filter(Boolean);
+    if (!items.length) {
+      toast('ألصق رابطًا واحدًا على الأقل (رابط في كل سطر).', 'error');
+      ta.focus();
+      return;
+    }
+    startBtn.disabled = true;
+    startBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ الاستيراد… قد يستغرق دقائق');
+    try {
+      const res = await api('/library/import', { method: 'POST', body: { items } });
+      resultBox.classList.remove('hidden');
+      resultBox.replaceChildren(...(res.results || []).map((r) => {
+        const label = r.title || r.input || r.id;
+        if (r.status === 'imported') {
+          return el('div', { class: 'import-row ok' }, icon('check'),
+            el('span', {}, `أُضيفت «${label}» (${r.added || 0} فصلًا${r.queued ? `، ${r.queued} في قائمة الترجمة` : ''})`));
+        }
+        if (r.status === 'exists') {
+          return el('div', { class: 'import-row' }, icon('info'), el('span', {}, `«${label}» موجودة في المكتبة مسبقًا`));
+        }
+        return el('div', { class: 'import-row err' }, icon('alert'), el('span', {}, `${r.input}: ${r.error || 'فشل الاستيراد'}`));
+      }));
+      toast(res.imported ? `استُورد ${res.imported} عملًا جديدًا${res.existing ? `، و${res.existing} موجودة مسبقًا` : ''}.` : 'لم يُستورد أي عمل جديد.', res.imported ? 'success' : 'info');
+      if (res.imported) {
+        state.library.items = null;
+        loadLibrary();
+      }
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+    startBtn.disabled = false;
+    startBtn.replaceChildren(icon('plus'), 'ابدأ الاستيراد');
+  });
+  const modal = el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'import-title' },
+    el('div', { class: 'modal-head' },
+      el('div', {},
+        el('h2', { class: 'modal-title', id: 'import-title' }, 'استيراد دفعة من الروابط'),
+        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'الصق روابط MangaDex أو العاشق (أو معرّفاتها) — رابط واحد في كل سطر، حتى 50 رابطًا.')
+      ),
+      el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
+    ),
+    el('div', { class: 'modal-body' },
+      ta,
+      el('p', { class: 'modal-note', style: { marginTop: '8px' } }, 'تُجلب آخر الفصول لكل عمل وتُضاف إلى المكتبة. الفصول العربية تُقرأ مباشرة، والفصول الإنجليزية تُترجم تلقائيًا حسب إعداد «ترجمة الفصول الجديدة».'),
+      resultBox
+    ),
+    el('div', { class: 'modal-foot' },
+      el('span', { class: 'modal-note' }, 'روابط MangaDex الرسمية تبدأ بـ mangadex.org/title/‏، وروابط العاشق تبدأ بـ 3asq.online/manga/‏.'),
+      startBtn
+    )
+  );
+  mountModal(modal);
+  setTimeout(() => { try { ta.focus(); } catch { /* */ } }, 40);
+}
+
+/* --------------------------------------------------------------------------
+   Notifications center
+   -------------------------------------------------------------------------- */
+
+const NOTIF_ICON = {
+  new_chapter: 'book',
+  translation_done: 'check',
+  translation_failed: 'alert',
+};
+
+async function openNotifications() {
+  const body = el('div', { class: 'activity-list notif-list' }, el('span', { class: 'setting-help' }, 'جارٍ التحميل…'));
+  const markBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, icon('check'), 'تعليم الكل كمقروء');
+  let items = [];
+  const draw = () => {
+    body.replaceChildren();
+    if (!items.length) {
+      body.append(el('span', { class: 'setting-help' }, 'لا توجد إشعارات بعد. ستظهر هنا الفصول الجديدة واكتمال الترجمات.'));
+      return;
+    }
+    for (const it of items) {
+      const target = it.chapter_id && it.kind !== 'new_chapter'
+        ? `#/read/${it.chapter_id}`
+        : (it.manga_id ? `#/manga/${encodeURIComponent(it.manga_id)}` : null);
+      const row = el('div', { class: 'activity-item notif-item' + (it.read ? '' : ' is-unread') },
+        el('span', { class: 'chip ' + (it.kind === 'translation_failed' ? 'chip-failed' : it.kind === 'new_chapter' ? 'chip-new' : 'chip-ready') }, icon(NOTIF_ICON[it.kind] || 'bell')),
+        el('div', { class: 'activity-info' },
+          el('div', { class: 'activity-title' }, it.title || ''),
+          el('div', { class: 'activity-msg' }, it.body || ''),
+          target ? el('a', { class: 'notif-link', href: target, onclick: () => markRead([it.id]) }, it.kind === 'new_chapter' ? 'فتح صفحة المانغا' : 'فتح الفصل') : null
+        ),
+        el('span', { class: 'activity-time', dir: 'ltr' }, fmtDate(it.created_at))
+      );
+      body.append(row);
+    }
+  };
+  const markRead = async (ids, all = false) => {
+    try {
+      const res = await api('/notifications/read', { method: 'POST', body: all ? { all: true } : { ids } });
+      items = res.items || items;
+      notifState.unread = Number(res.unread) || 0;
+      updateNotifBadge();
+      draw();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  };
+  markBtn.addEventListener('click', async () => {
+    markBtn.disabled = true;
+    await markRead([], true);
+    markBtn.disabled = false;
+    closeModal();
+    toast('عُلّمت كل الإشعارات كمقروءة.', 'success');
+  });
+  const modal = el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'notif-title' },
+    el('div', { class: 'modal-head' },
+      el('div', {},
+        el('h2', { class: 'modal-title', id: 'notif-title' }, 'الإشعارات'),
+        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'الفصول الجديدة في مكتبتك واكتمال الترجمات — محفوظة على الخادم وتصلك أيضًا على الهاتف.')
+      ),
+      el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
+    ),
+    el('div', { class: 'modal-body' }, body),
+    el('div', { class: 'modal-foot' },
+      el('span', { class: 'modal-note' }, 'تُحدَّث القائمة تلقائيًا كل بضع ثوانٍ أثناء فتح التطبيق.'),
+      markBtn)
+  );
+  mountModal(modal);
+  try {
+    const d = await api('/notifications?limit=40');
+    items = d.items || [];
+    notifState.unread = Number(d.unread) || 0;
+    updateNotifBadge();
+    draw();
+  } catch (e) {
+    body.replaceChildren(el('span', { class: 'setting-help' }, e.message));
+  }
+}
+
 /* --------------------------------------------------------------------------
    Manga detail view
    -------------------------------------------------------------------------- */
@@ -837,7 +1294,9 @@ function buildDetailView(d) {
   ));
 
   // ---- hero ----
+  const isArabicSource = d.source === 'asq';
   const chips = [];
+  if (isArabicSource) chips.push(el('span', { class: 'chip chip-ready', title: 'فصول هذا العمل مترجمة للعربية من مصدر العاشق' }, 'ترجمة عربية · العاشق'));
   if (d.year) chips.push(el('span', { class: 'chip chip-lang' }, d.year));
   if (d.status) chips.push(el('span', { class: 'chip chip-lang' }, MANGA_STATUS[d.status] || d.status));
   (d.tags || []).slice(0, 6).forEach((t) => chips.push(el('span', { class: 'chip chip-soft' }, t)));
@@ -883,7 +1342,9 @@ function buildDetailView(d) {
   const moreBtn = el('button', {
     class: 'btn btn-ghost btn-sm',
     type: 'button',
-    title: 'جلب فصول أقدم من خارج آخر 100 فصل على MangaDex (بلا ترجمة تلقائية)',
+    title: isArabicSource
+      ? 'جلب فصول أقدم من مصدر العاشق (العربية)'
+      : 'جلب فصول أقدم من خارج آخر 100 فصل على MangaDex (بلا ترجمة تلقائية)',
     onclick: () => loadMoreChapters(d, moreBtn),
   }, icon('download'), 'جلب فصول أقدم');
   const glossaryBtn = el('button', {
@@ -916,11 +1377,11 @@ function buildDetailView(d) {
         ),
         el('div', { class: 'detail-actions' },
           syncBtn,
-          bulkBtn,
+          isArabicSource ? null : bulkBtn,
           moreBtn,
-          glossaryBtn,
-          rerenderBtn,
-          el('label', { class: 'switch', title: 'ترجمة الفصول الجديدة تلقائيًا عند نزولها' }, autoSwitch, el('span', { class: 'switch-track' }), el('span', {}, 'ترجمة تلقائية للفصول الجديدة')),
+          isArabicSource ? null : glossaryBtn,
+          isArabicSource ? null : rerenderBtn,
+          isArabicSource ? null : el('label', { class: 'switch', title: 'ترجمة الفصول الجديدة تلقائيًا عند نزولها' }, autoSwitch, el('span', { class: 'switch-track' }), el('span', {}, 'ترجمة تلقائية للفصول الجديدة')),
           delBtn
         ),
         d.last_error ? el('div', { class: 'detail-errors' }, el('div', { class: 'error-box warn' }, icon('alert'), el('div', {}, `تعذّر آخر فحص: ${d.last_error}`))) : null
@@ -941,7 +1402,9 @@ function buildDetailView(d) {
     view.append(el('div', { class: 'empty' },
       el('div', { class: 'empty-art' }, '…'),
       el('h3', {}, 'لا توجد فصول متاحة بعد'),
-      el('p', {}, 'لم نجد فصولًا مترجمة إلى العربية أو الإنجليزية لهذا العمل على MangaDex. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.')
+      el('p', {}, isArabicSource
+        ? 'لم نعثر على فصول منشورة لهذا العمل في مصدر العاشق حتى الآن. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.'
+        : 'لم نجد فصولًا مترجمة إلى العربية أو الإنجليزية لهذا العمل على MangaDex. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.')
     ));
     return view;
   }
@@ -951,7 +1414,9 @@ function buildDetailView(d) {
   view.append(list);
 
   view.append(el('p', { class: 'modal-note', style: { marginTop: '18px', textAlign: 'center' } },
-    'تُجلب الفصول من MangaDex وتُترجم آليًا؛ الترجمة الآلية قد تخطئ في بعض الجمل. اضغط على أي فصل لقراءته.'));
+    isArabicSource
+      ? 'الفصول من مصدر العاشق (3asq) بترجمة عربية جاهزة كما نشرها فريق الترجمة الأصلي. تُجلب الصفحات عند فتح الفصل أول مرة ثم تُحفظ للقراءة دون اتصال.'
+      : 'تُجلب الفصول من MangaDex وتُترجم آليًا؛ الترجمة الآلية قد تخطئ في بعض الجمل. اضغط على أي فصل لقراءته.'));
   return view;
 }
 
@@ -987,7 +1452,7 @@ function buildChapterRow(ch, d) {
     },
   });
 
-  const meta = [el('span', {}, `${ch.pages_count} صفحة`), el('span', {}, langLabel(ch.language))];
+  const meta = [el('span', {}, ch.pages_count ? `${ch.pages_count} صفحة` : 'عدد الصفحات يُحسب عند الفتح'), el('span', {}, langLabel(ch.language))];
   if (ch.group_name) meta.push(el('span', {}, ch.group_name));
   if (ch.publish_at) meta.push(el('span', {}, fmtDate(ch.publish_at)));
   if (ch.downloaded) meta.push(el('span', { style: { color: 'var(--teal)', fontWeight: 600 } }, 'محفوظ دون اتصال'));
@@ -1304,16 +1769,46 @@ async function renderReaderView() {
   root.append(el('div', { class: 'loading-block', style: { margin: 'auto', color: 'rgba(244,237,224,.75)' } }, el('div', { class: 'spinner light' }), 'جارٍ فتح الفصل…'));
 
   let ch;
+  let offlineOnly = false;
   try {
     ch = await api('/chapters/' + chapterId);
   } catch (e) {
-    if (state.route.name !== 'read' || state.route.chapterId !== chapterId) { root.remove(); return; }
-    root.replaceChildren(el('div', { class: 'loading-block', style: { margin: 'auto' } },
-      el('div', { class: 'error-box' }, icon('alert'), el('div', {}, `تعذّر فتح الفصل: ${e.message}`)),
-      el('a', { class: 'btn btn-dark', href: '#/' }, icon('arrow-right'), 'العودة إلى المكتبة')));
-    return;
+    // Server unreachable (or PIN not entered yet): try the on-device copy.
+    let snapshot = null;
+    try {
+      snapshot = await offlineDb.getChapter(chapterId);
+    } catch {
+      snapshot = null;
+    }
+    if (snapshot && snapshot.chapter) {
+      ch = { ...snapshot.chapter };
+      offlineOnly = true;
+    } else {
+      if (state.route.name !== 'read' || state.route.chapterId !== chapterId) { root.remove(); return; }
+      root.replaceChildren(el('div', { class: 'loading-block', style: { margin: 'auto' } },
+        el('div', { class: 'error-box' }, icon('alert'), el('div', {}, `تعذّر فتح الفصل: ${e.message}`)),
+        el('a', { class: 'btn btn-dark', href: '#/' }, icon('arrow-right'), 'العودة إلى المكتبة')));
+      return;
+    }
   }
   if (state.route.name !== 'read' || state.route.chapterId !== chapterId) { root.remove(); return; }
+
+  // Saved pages on this device load instantly and keep working without internet.
+  let offline = null;
+  try {
+    offline = await loadOfflineUrls(chapterId);
+  } catch {
+    offline = null;
+  }
+  if (state.route.name !== 'read' || state.route.chapterId !== chapterId) {
+    if (offline && offline.urls) offline.urls.forEach((u) => { try { URL.revokeObjectURL(u); } catch { /* */ } });
+    root.remove();
+    return;
+  }
+  if (offline && offline.meta) {
+    if (!Number(ch.pages_count) && offline.meta.pages_count) ch.pages_count = offline.meta.pages_count;
+    if (!ch.manga && offline.meta.chapter && offline.meta.chapter.manga) ch.manga = offline.meta.chapter.manga;
+  }
 
   const pages = Number(ch.pages_count) || 0;
   if (pages <= 0) {
@@ -1323,7 +1818,9 @@ async function renderReaderView() {
     return;
   }
 
+  if (offline) ch.offlineLocal = true;
   const reader = {
+    offlineOnly,
     ch,
     root,
     pages,
@@ -1346,17 +1843,23 @@ async function renderReaderView() {
   };
   reader.index = (!ch.read && ch.last_page > 0 && ch.last_page < pages) ? Math.floor(ch.last_page) : 0;
   state.reader = reader;
+  attachReaderOffline(reader, offline);
   openReaderDom(reader);
+  if (offlineOnly) {
+    toast('أنت غير متصل بالخادم — تُعرض النسخة المحفوظة على جهازك.', 'info');
+  }
 }
 
 function pageUrl(reader, index, bust = '') {
   const ch = reader.ch;
   const showingOriginal = !ch.is_translated || (reader.showOriginal && ch.language !== 'ar');
   const version = showingOriginal ? 'orig' : 'ar';
+  const local = reader.offline && reader.offline.versions && reader.offline.versions[version];
+  if (local && local[index]) return local[index];
   const params = new URLSearchParams({ v: version });
   if (showingOriginal && ch.is_translated) params.set('src', 'orig');
   if (bust) params.set('r', bust);
-  return `${API}/chapters/${ch.id}/pages/${index}?${params.toString()}`;
+  return withPin(`${API}/chapters/${ch.id}/pages/${index}?${params.toString()}`);
 }
 
 function openReaderDom(reader) {
@@ -1505,12 +2008,13 @@ function renderReaderControls(reader) {
   setChevron(dom.prevPageBtn, isLtr ? 'chevron-left' : 'chevron-right');
   setChevron(dom.nextPageBtn, isLtr ? 'chevron-right' : 'chevron-left');
 
-  dom.downloadBtn.classList.toggle('active', Boolean(reader.ch.downloaded));
+  const savedOffline = Boolean(reader.ch.downloaded || reader.ch.offlineLocal);
+  dom.downloadBtn.classList.toggle('active', savedOffline);
   const dlLabel = dom.downloadBtn.querySelector('span');
-  if (dlLabel) dlLabel.textContent = reader.ch.downloaded ? 'محفوظ' : 'حفظ';
-  dom.downloadBtn.title = reader.ch.downloaded
-    ? 'هذا الفصل محفوظ على الجهاز للقراءة دون اتصال'
-    : 'حفظ صفحات الفصل على الجهاز للقراءة دون اتصال';
+  if (dlLabel && !reader.savingOffline) dlLabel.textContent = savedOffline ? 'محفوظ' : 'حفظ';
+  dom.downloadBtn.title = savedOffline
+    ? 'هذا الفصل محفوظ للقراءة دون اتصال — اضغط لتحديث النسخة المحفوظة'
+    : 'حفظ صفحات الفصل على هذا الجهاز للقراءة دون اتصال';
 
   const canEdit = Boolean(reader.ch.is_translated) && reader.ch.language !== 'ar' && paged;
   dom.editorBtn.classList.toggle('hidden', !canEdit);
@@ -1551,21 +2055,96 @@ function toggleReaderDir(reader) {
 
 async function downloadChapterOffline(reader) {
   const btn = reader.dom.downloadBtn;
-  if (!btn || btn.disabled) return;
+  if (!btn || btn.disabled || reader.savingOffline) return;
+  reader.savingOffline = true;
   btn.disabled = true;
   const label = btn.querySelector('span');
-  if (label) label.textContent = 'جارٍ الحفظ…';
+  const setLabel = (t) => { if (label) label.textContent = t; };
+  setLabel('جارٍ الحفظ…');
+  const ch = reader.ch;
+  const pages = Number(reader.pages) || 0;
+  const showingOriginal = !ch.is_translated || (reader.showOriginal && ch.language !== 'ar');
+  const version = showingOriginal ? 'orig' : 'ar';
   try {
-    const fresh = await api(`/chapters/${reader.ch.id}/download`, { method: 'POST' });
-    if (state.reader !== reader) return;
-    reader.ch = { ...reader.ch, ...fresh };
-    const count = (fresh.download_result && fresh.download_result.pages) || fresh.pages_count || 0;
-    toast(`حُفظت ${count} صفحة على الجهاز — يمكن قراءتها دون اتصال بالإنترنت.`, 'success');
+    if (pages <= 0) throw new Error('عدد صفحات الفصل غير معروف بعد.');
+    // 1) Ask the server to cache the original pages too (so the chapter is
+    //    available from the server as well); failures here don't block the local copy.
+    try {
+      await api(`/chapters/${ch.id}/download`, { method: 'POST' });
+    } catch {
+      /* local saving below still works */
+    }
+    // 2) Save every page of the shown version into the on-device store.
+    const pin = getPin();
+    let bytes = 0;
+    for (let i = 0; i < pages; i++) {
+      if (state.reader !== reader) return;
+      setLabel(`حفظ ${i + 1}/${pages}`);
+      const params = new URLSearchParams({ v: version });
+      if (showingOriginal && ch.is_translated) params.set('src', 'orig');
+      const resp = await fetch(`${API}/chapters/${ch.id}/pages/${i}?${params.toString()}`, {
+        headers: pin ? { 'X-Hibr-Pin': pin } : {},
+      });
+      if (!resp.ok) throw new Error(`تعذّر حفظ الصفحة ${i + 1} (${resp.status})`);
+      const blob = await resp.blob();
+      if (!blob || blob.size < 100) throw new Error(`الصفحة ${i + 1} فارغة`);
+      bytes += blob.size;
+      await offlineDb.putPage(ch.id, version, i, blob);
+    }
+    let prev = null;
+    try { prev = await offlineDb.getChapter(ch.id); } catch { prev = null; }
+    const versions = Array.from(new Set([...((prev && prev.versions) || []), version]));
+    const versionsBytes = { ...((prev && prev.versionsBytes) || {}) };
+    versionsBytes[version] = bytes;
+    const totalBytes = Object.values(versionsBytes).reduce((a, b) => a + (Number(b) || 0), 0);
+    const meta = {
+      id: Number(ch.id),
+      chapter_id: Number(ch.id),
+      manga_id: ch.manga ? ch.manga.id : null,
+      manga_title: ch.manga ? displayTitle(ch.manga) : '',
+      number: ch.number,
+      title: ch.title || '',
+      language: ch.language || '',
+      is_translated: Boolean(ch.is_translated),
+      pages_count: pages,
+      versions,
+      versionsBytes,
+      bytes: totalBytes,
+      saved_at: new Date().toISOString(),
+      chapter: {
+        id: ch.id,
+        number: ch.number,
+        title: ch.title || '',
+        language: ch.language || '',
+        is_translated: Boolean(ch.is_translated),
+        pages_count: pages,
+        status: 'ready',
+        read: Boolean(ch.read),
+        last_page: Number(ch.last_page) || 0,
+        manga: ch.manga || null,
+        prev_id: ch.prev_id != null ? ch.prev_id : null,
+        next_id: ch.next_id != null ? ch.next_id : null,
+        position: ch.position != null ? ch.position : null,
+        chapters_total: ch.chapters_total != null ? ch.chapters_total : null,
+      },
+    };
+    await offlineDb.putChapter(meta);
+    const offline = await loadOfflineUrls(ch.id);
+    attachReaderOffline(reader, offline);
+    reader.ch = { ...reader.ch, offlineLocal: true };
+    toast(`حُفظت ${pages} صفحة على هذا الجهاز — يمكن قراءتها دون اتصال بالإنترنت.`, 'success');
   } catch (e) {
-    toast(e.message, 'error');
+    toast(e.message || 'تعذّر حفظ الفصل على الجهاز. تأكد من توفّر مساحة كافية.', 'error');
   }
+  reader.savingOffline = false;
   btn.disabled = false;
-  if (state.reader === reader) renderReaderControls(reader);
+  if (state.reader === reader) {
+    renderReaderControls(reader);
+    if (reader.ch.offlineLocal) {
+      if (reader.mode === 'paged') loadPagedImage(reader, '');
+      else { applyReaderMode(reader); renderReaderControls(reader); }
+    }
+  }
 }
 
 function toggleReaderSource(reader) {
@@ -2176,7 +2755,13 @@ function teardownReader() {
   if (reader.onKey) window.removeEventListener('keydown', reader.onKey);
   if (reader.onVisibility) document.removeEventListener('visibilitychange', reader.onVisibility);
   // Persist the last page synchronously-ish.
-  flushReaderProgress(reader);
+  if (!reader.offlineOnly) flushReaderProgress(reader);
+  if (reader.offlineUrls && reader.offlineUrls.length) {
+    for (const u of reader.offlineUrls) {
+      try { URL.revokeObjectURL(u); } catch { /* */ }
+    }
+    reader.offlineUrls = [];
+  }
   reader.root.remove();
   document.querySelectorAll('.reader-root').forEach((n) => n.remove());
   document.body.style.overflow = '';
@@ -2243,13 +2828,68 @@ function renderSettingsModal(s) {
     placeholder: s.llm_api_key_set ? 'مفتاح محفوظ — اتركه فارغًا للإبقاء عليه' : 'مفتاح API (غير مطلوب مع Ollama المحلي)',
     'aria-label': 'مفتاح API',
   });
+  // ---- LLM presets + connection test ----
+  const LLM_PRESETS = {
+    gemini: { label: 'Google Gemini (مجاني بحدود)', base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash', keyHint: 'مفتاح مجاني من Google AI Studio (aistudio.google.com)' },
+    groq: { label: 'Groq (سريع جدًا، مجاني بحدود)', base: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile', keyHint: 'مفتاح مجاني من console.groq.com' },
+    openrouter: { label: 'OpenRouter (نماذج متعددة)', base: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini', keyHint: 'مفتاح من openrouter.ai/keys' },
+    deepseek: { label: 'DeepSeek', base: 'https://api.deepseek.com/v1', model: 'deepseek-chat', keyHint: 'مفتاح من platform.deepseek.com' },
+    openai: { label: 'OpenAI', base: 'https://api.openai.com/v1', model: 'gpt-4o-mini', keyHint: 'مفتاح من platform.openai.com' },
+    ollama: { label: 'Ollama (محلي على جهازك — بدون مفتاح)', base: 'http://localhost:11434/v1', model: 'qwen2.5:7b', keyHint: 'لا يحتاج مفتاحًا' },
+    custom: { label: 'مخصص…', base: '', model: '', keyHint: '' },
+  };
+  const detectLlmPreset = () => {
+    const base = String(s.llm_base_url || '').replace(/\/+$/, '').toLowerCase();
+    if (!base) return 'ollama';
+    for (const [k, p] of Object.entries(LLM_PRESETS)) {
+      if (p.base && p.base.replace(/\/+$/, '').toLowerCase() === base) return k;
+    }
+    return 'custom';
+  };
+  const presetSelect = el('select', { 'aria-label': 'مزوّد الذكاء الاصطناعي الجاهز' },
+    Object.entries(LLM_PRESETS).map(([k, p]) => el('option', { value: k, selected: detectLlmPreset() === k }, p.label)));
+  presetSelect.addEventListener('change', () => {
+    const p = LLM_PRESETS[presetSelect.value];
+    if (p && p.base) {
+      llmBase.value = p.base;
+      llmModel.value = p.model;
+    }
+    if (p && p.keyHint) llmKey.placeholder = p.keyHint;
+    if (presetSelect.value === 'ollama') llmKey.value = '';
+  });
+  const testBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'إرسال جملة قصيرة للتأكد من أن المزوّد يستجيب' }, icon('sparkle'), 'اختبار المزوّد');
+  const testOut = el('span', { class: 'setting-help', dir: 'auto' });
+  testBtn.addEventListener('click', async () => {
+    if (!llmBase.value.trim() || !llmModel.value.trim()) {
+      toast('أدخل عنوان الخدمة واسم النموذج أولًا.', 'error');
+      return;
+    }
+    testBtn.disabled = true;
+    testBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ الاختبار…');
+    testOut.textContent = '';
+    try {
+      const body = { base_url: llmBase.value.trim(), model: llmModel.value.trim() };
+      if (llmKey.value.trim()) body.api_key = llmKey.value.trim();
+      const res = await api('/llm/test', { method: 'POST', body });
+      testOut.textContent = `نجح الاتصال ✓ الترجمة التجريبية: «${res.sample || ''}»`;
+      toast('مزوّد الذكاء الاصطناعي يعمل بنجاح.', 'success');
+    } catch (e) {
+      testOut.textContent = e.message;
+      toast(e.message, 'error');
+    }
+    testBtn.disabled = false;
+    testBtn.replaceChildren(icon('sparkle'), 'اختبار المزوّد');
+  });
+
   const llmBox = el('div', { class: 'llm-box' + (s.translation_provider === 'llm' ? '' : ' hidden') },
-    el('div', { class: 'llm-help' }, 'يناسب أي خدمة متوافقة مع OpenAI: Ollama المحلي (بدون مفتاح)، OpenRouter، Google Gemini (عبر نقطة نهاياته المتوافقة مع OpenAI)، إلخ. عند فشله نعود تلقائيًا إلى Google ثم البدائل.'),
+    el('div', { class: 'llm-help' }, 'اختر مزوّدًا جاهزًا (Gemini أو Groq مجانيان بحدود بعدد الطلبات، أو Ollama المحلي بلا إنترنت ومفتاح). يمكنك أيضًا كتابة أي خدمة متوافقة مع OpenAI. عند فشل المزوّد نعود تلقائيًا إلى Google ثم البدائل.'),
     el('div', { class: 'llm-grid' },
+      el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'مزوّد جاهز'), presetSelect),
       el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'عنوان الخدمة (Base URL)'), llmBase),
       el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'النموذج (Model)'), llmModel),
       el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'مفتاح API'), llmKey)
-    )
+    ),
+    el('div', { class: 'inline-row wrap', style: { marginTop: '10px' } }, testBtn, testOut)
   );
   provider.addEventListener('change', () => llmBox.classList.toggle('hidden', provider.value !== 'llm'));
 
@@ -2376,7 +3016,9 @@ function renderSettingsModal(s) {
     restoreBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ الاستعادة…');
     try {
       const buf = await file.arrayBuffer();
-      const resp = await fetch(API + '/backup/restore', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: buf });
+      const restoreHeaders = { 'Content-Type': 'application/zip' };
+      if (getPin()) restoreHeaders['X-Hibr-Pin'] = getPin();
+      const resp = await fetch(API + '/backup/restore', { method: 'POST', headers: restoreHeaders, body: buf });
       let payload = null;
       try { payload = await resp.json(); } catch { /* */ }
       if (!resp.ok) throw new Error((payload && payload.detail) || `فشلت الاستعادة (${resp.status})`);
@@ -2389,9 +3031,69 @@ function renderSettingsModal(s) {
     }
   });
   const backupBox = el('div', { class: 'inline-row wrap' },
-    el('a', { class: 'btn btn-ghost btn-sm', href: '/api/backup', download: '', title: 'تنزيل ملف ZIP يحتوي قاعدة البيانات والأغلفة' }, icon('download'), 'تنزيل نسخة احتياطية'),
+    s.storage_backend === 'postgres'
+      ? el('span', { class: 'setting-help' }, 'الخادم يستخدم PostgreSQL — النسخ الاحتياطي والاستعادة المحليان معطّلان هنا؛ استخدم نسخ قاعدة البيانات من لوحة مزوّد الاستضافة.')
+      : null,
+    el('a', { class: 'btn btn-ghost btn-sm', href: withPin(API + '/backup'), download: '', title: 'تنزيل ملف ZIP يحتوي قاعدة البيانات والأغلفة' }, icon('download'), 'تنزيل نسخة احتياطية'),
     restoreBtn,
     restoreInput
+  );
+
+  // ---- on-device offline chapters ----
+  const offlineBox = el('div', { class: 'activity-list offline-list' }, el('span', { class: 'setting-help' }, 'جارٍ القراءة…'));
+  const loadOfflineList = async () => {
+    let items;
+    try {
+      items = await offlineDb.listChapters();
+    } catch {
+      offlineBox.replaceChildren(el('span', { class: 'setting-help' }, 'التخزين المحلي لهذا الجهاز غير متاح هنا.'));
+      return;
+    }
+    items = (items || []).slice().sort((a, b) => String(b.saved_at || '').localeCompare(String(a.saved_at || '')));
+    if (!items.length) {
+      offlineBox.replaceChildren(el('span', { class: 'setting-help' }, 'لا توجد فصول محفوظة على هذا الجهاز بعد. افتح أي فصل واضغط زر «حفظ» في القارئ لتنزيله.'));
+      return;
+    }
+    offlineBox.replaceChildren();
+    for (const it of items) {
+      const del = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', title: 'حذف النسخة المحفوظة من الجهاز', 'aria-label': `حذف الفصل ${it.number} من الجهاز` }, icon('trash'));
+      del.addEventListener('click', async () => {
+        del.disabled = true;
+        try {
+          await offlineDb.deleteChapter(it.id);
+          if (state.reader && state.reader.ch && Number(state.reader.ch.id) === Number(it.id)) {
+            state.reader.ch.offlineLocal = false;
+            attachReaderOffline(state.reader, null);
+          }
+          toast('حُذف الفصل المحفوظ من هذا الجهاز.', 'success');
+        } catch (e) {
+          toast('تعذّر الحذف: ' + (e.message || ''), 'error');
+        }
+        loadOfflineList();
+      });
+      offlineBox.append(el('div', { class: 'activity-item' },
+        el('span', { class: 'chip chip-ready' }, icon('download')),
+        el('div', { class: 'activity-info' },
+          el('div', { class: 'activity-title' }, `${it.manga_title || 'مانغا'} — الفصل ${it.number}${it.title ? `: ${it.title}` : ''}`),
+          el('div', { class: 'activity-msg' }, `${it.pages_count || 0} صفحة · ${fmtBytes(it.bytes || 0)}${it.saved_at ? ` · حُفظ ${fmtDate(it.saved_at)}` : ''}`)
+        ),
+        el('a', { class: 'btn btn-ghost btn-sm', href: `#/read/${it.id}`, onclick: closeModal, title: 'فتح الفصل' }, icon('book')),
+        del
+      ));
+    }
+  };
+  loadOfflineList();
+
+  // ---- server & privacy ----
+  const serverInfo = el('div', { class: 'storage-box' },
+    el('div', { class: 'storage-row' }, el('span', {}, 'قاعدة البيانات'), el('strong', {}, s.storage_backend === 'postgres' ? 'PostgreSQL (دائمة)' : 'SQLite (محلية)')),
+    el('div', { class: 'storage-row' }, el('span', {}, 'حفظ الأغلفة والصفحات داخل قاعدة البيانات'), el('strong', {}, s.blob_persistence ? 'مفعّل' : 'غير مفعّل')),
+    el('div', { class: 'storage-row' }, el('span', {}, 'المزامنة المجدولة على الخادم'), el('strong', {}, s.cron_configured ? 'مفعّلة' : 'غير مفعّلة')),
+    el('div', { class: 'storage-row' }, el('span', {}, 'رمز حماية الوصول (PIN)'), el('strong', {}, s.pin_required ? 'مفعّل — مطلوب عند الدخول' : 'غير مفعّل'))
+  );
+  const linksRow = el('div', { class: 'inline-row wrap', style: { marginTop: '10px' } },
+    el('a', { class: 'btn btn-ghost btn-sm', href: (window.HIBR_API_BASE || '') + '/privacy', target: '_blank', rel: 'noopener' }, icon('external'), 'سياسة الخصوصية'),
+    el('a', { class: 'btn btn-ghost btn-sm', href: 'https://github.com/djarou650-pixel/hibr', target: '_blank', rel: 'noopener' }, icon('external'), 'الكود المصدري على GitHub')
   );
 
   // ---- activity ----
@@ -2452,8 +3154,12 @@ function renderSettingsModal(s) {
         el('div', { class: 'field' }, el('span', { class: 'chip chip-soft' }, 'مسح النص الأصلي ثم كتابة العربية')))
     ),
     settingsSection('الإشعارات والتشغيل',
-      settingRow('إشعارات المتصفح', 'نُنبّهك عند نزول فصول جديدة أو اكتمال ترجمة فصل وأنت على صفحة المكتبة.', notifBox),
+      settingRow('إشعارات الجهاز', 'نُنبّهك عند نزول فصول جديدة أو اكتمال ترجمة أو فشلها. في تطبيق أندرويد تصل كإشعارات النظام، وفي المتصفح تظهر أثناء فتح التطبيق. جرّب الإشعارات من جرس الإشعارات أعلى الصفحة.', notifBox),
       settingRow('التشغيل التلقائي مع ويندوز', 'يشغّل حِبْر في الخلفية فور تسجيل الدخول دون فتح نافذة.', autoStartBox)
+    ),
+    settingsSection('القراءة دون اتصال على هذا الجهاز',
+      settingRow('الفصول المحفوظة محليًا', 'تُحفظ صفحات الفصل داخل جهازك (IndexedDB) وتُستخدم تلقائيًا في القارئ حتى لو انقطع الاتصال بالخادم أو بالإنترنت.', el('span', { class: 'chip chip-soft' }, 'حفظ محلي')),
+      offlineBox
     ),
     settingsSection('المساحة والتخزين',
       settingRow('المساحة المستخدمة', 'الصفحات العربية والأصلية تُحفظ داخل مجلد data. حذف الصفحات الأصلية القديمة لا يؤثر على القراءة بالعربية.',
@@ -2465,8 +3171,12 @@ function renderSettingsModal(s) {
         backupBox)
     ),
     settingsSection('سجل النشاط', activityBox),
+    settingsSection('الخادم والخصوصية',
+      settingRow('معلومات الخادم', 'عند تشغيل حِبْر على استضافة مثل Render نحتاج قاعدة PostgreSQL دائمة (HIBR_DATABASE_URL) ومزامنة مجدولة (HIBR_CRON_TOKEN) كي لا تضيع المكتبة عند إعادة التشغيل.', serverInfo),
+      linksRow
+    ),
     el('div', { class: 'modal-foot' },
-      el('span', { class: 'modal-note' }, 'كل شيء يعمل محليًا على جهازك: الصور والترجمات وقاعدة البيانات في مجلد data داخل المشروع.'),
+      el('span', { class: 'modal-note' }, 'بيانات المكتبة على الخادم الذي تستخدمه: محليًا داخل مجلد data، وعند الاستضافة في قاعدة البيانات التي تضبطها. راجع سياسة الخصوصية للمزيد.'),
       saveBtn
     )
   );
@@ -2517,6 +3227,16 @@ function renderSettingsModal(s) {
    -------------------------------------------------------------------------- */
 
 document.getElementById('nav-settings').addEventListener('click', openSettings);
+document.getElementById('nav-notifications')?.addEventListener('click', openNotifications);
+
+// ---- notifications polling (server-side events + native/browser push) ----
+setInterval(() => {
+  if (document.visibilityState === 'visible') pollNotifications();
+}, 20000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') pollNotifications();
+});
+pollNotifications();
 document.getElementById('nav-library').addEventListener('click', () => {
   // Returning to "library" via nav resets any active search.
   if (state.search.results !== null || state.search.loading || state.search.error) {
@@ -2533,7 +3253,7 @@ document.getElementById('nav-library').addEventListener('click', () => {
 window.addEventListener('hashchange', onRouteChange);
 
 // ---- PWA: service worker + install prompt ----
-if ('serviceWorker' in navigator) {
+if ('serviceWorker' in navigator && !window.HIBR_NO_SW) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => { /* offline shell is optional */ });
   });

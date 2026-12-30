@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -34,6 +35,7 @@ class Manga(Base):
     status = Column(String, nullable=True)
     tags = Column(Text, nullable=True)  # JSON array
     original_language = Column(String, nullable=True)
+    source = Column(String, nullable=False, default="mangadex", server_default="mangadex")
     auto_translate = Column(Boolean, default=True, nullable=False)
     added_at = Column(DateTime, default=utcnow, nullable=False)
     watch_started_at = Column(DateTime, default=utcnow, nullable=False)
@@ -136,3 +138,29 @@ class GlossaryEntry(Base):
     target = Column(String, nullable=False)
     default_translation = Column(String, nullable=True)  # MT output for `source`, used to locate it in sentences
     created_at = Column(DateTime, default=utcnow, nullable=False)
+
+
+class Notification(Base):
+    """Recent events (new chapters, finished translations) shown in the app and pushed to the device."""
+
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    kind = Column(String, nullable=False)  # new_chapter | translation_done | translation_failed
+    title = Column(String, nullable=False)
+    body = Column(Text, nullable=False, default="")
+    manga_id = Column(String, nullable=True)
+    chapter_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    read = Column(Boolean, default=False, nullable=False)
+
+
+class Blob(Base):
+    """File mirror kept in the database so covers/pages survive ephemeral hosts (e.g. Render)."""
+
+    __tablename__ = "blobs"
+
+    path = Column(String, primary_key=True)  # path relative to DATA_DIR, forward slashes
+    data = Column(LargeBinary, nullable=False)
+    size = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime, default=utcnow, nullable=False)

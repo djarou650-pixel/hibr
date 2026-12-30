@@ -1,10 +1,11 @@
-﻿'use strict';
+'use strict';
 
 /* ==========================================================================
-   ط­ظگط¨ظ’ط± â€” Hibr frontend (vanilla SPA, RTL)
+   حِبْر — Hibr frontend (vanilla SPA, RTL)
    ========================================================================== */
 
-const API = (window.HIBR_API_BASE || '') + '/api';
+const API_BASE = window.HIBR_API_BASE || '';
+const API = API_BASE + '/api';
 
 /* --------------------------------------------------------------------------
    Tiny DOM helpers
@@ -67,8 +68,50 @@ function toast(message, type = 'info') {
   }, type === 'error' ? 5600 : 3800);
 }
 
-async function api(path, { method = 'GET', body } = {}) {
+function getPin() {
+  try {
+    return localStorage.getItem('hibr.pin') || '';
+  } catch {
+    return '';
+  }
+}
+
+function setPin(pin) {
+  try {
+    if (pin) localStorage.setItem('hibr.pin', pin);
+    else localStorage.removeItem('hibr.pin');
+  } catch {
+    /* storage may be unavailable */
+  }
+}
+
+function withPin(url) {
+  const pin = getPin();
+  if (!pin) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'pin=' + encodeURIComponent(pin);
+}
+
+function requestPin(message) {
+  for (let i = 0; i < 3; i++) {
+    let value = null;
+    try {
+      value = window.prompt(message || 'هذا الخادم محمي برمز دخول. أدخل الرمز (PIN):', '');
+    } catch {
+      value = null;
+    }
+    if (value == null) return false;
+    value = value.trim();
+    if (!value) continue;
+    setPin(value);
+    return true;
+  }
+  return false;
+}
+
+async function api(path, { method = 'GET', body } = {}, retried = false) {
   const init = { method, headers: {} };
+  const pin = getPin();
+  if (pin) init.headers['X-Hibr-Pin'] = pin;
   if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
@@ -77,7 +120,9 @@ async function api(path, { method = 'GET', body } = {}) {
   try {
     resp = await fetch(API + path, init);
   } catch {
-    throw new Error('طھط¹ط°ظ‘ط± ط§ظ„ط§طھطµط§ظ„ ط¨ط§ظ„ط®ط§ط¯ظ…. طھط£ظƒط¯ ظ…ظ† ط£ظ† طھط·ط¨ظٹظ‚ ط­ظگط¨ظ’ط± ظٹط¹ظ…ظ„.');
+    const err = new Error('تعذّر الاتصال بالخادم. تأكد من أن تطبيق حِبْر يعمل.');
+    err.network = true;
+    throw err;
   }
   let data = null;
   try {
@@ -85,11 +130,19 @@ async function api(path, { method = 'GET', body } = {}) {
   } catch {
     /* non-json */
   }
+  if (resp.status === 401 && data && data.pin_required && !retried) {
+    setPin('');
+    if (requestPin(data.detail)) return api(path, { method, body }, true);
+    const pinErr = new Error(data.detail || 'هذا الخادم محمي برمز دخول');
+    pinErr.status = resp.status;
+    throw pinErr;
+  }
   if (!resp.ok) {
     let msg = data && (data.detail || data.message);
     if (msg && typeof msg !== 'string') msg = JSON.stringify(msg);
-    const err = new Error(msg || `ط®ط·ط£ ط؛ظٹط± ظ…طھظˆظ‚ط¹ (${resp.status})`);
+    const err = new Error(msg || `خطأ غير متوقع (${resp.status})`);
     err.status = resp.status;
+    err.data = data;
     throw err;
   }
   return data;
@@ -111,32 +164,32 @@ function fmtDate(iso) {
 }
 
 function displayTitle(m) {
-  if (!m) return 'ط¨ط¯ظˆظ† ط¹ظ†ظˆط§ظ†';
-  return (m.title && m.title.trim()) || m.title_ar || 'ط¨ط¯ظˆظ† ط¹ظ†ظˆط§ظ†';
+  if (!m) return 'بدون عنوان';
+  return (m.title && m.title.trim()) || m.title_ar || 'بدون عنوان';
 }
 
 function firstLetter(s) {
   const t = String(s || '').trim();
-  return t ? Array.from(t)[0] : 'ط­';
+  return t ? Array.from(t)[0] : 'ح';
 }
 
 const MANGA_STATUS = {
-  ongoing: 'ظ…ط³طھظ…ط±ط©',
-  completed: 'ظ…ظƒطھظ…ظ„ط©',
-  hiatus: 'ظ…طھظˆظ‚ظپط© ظ…ط¤ظ‚طھظ‹ط§',
-  cancelled: 'ظ…ظ„ط؛ط§ط©',
+  ongoing: 'مستمرة',
+  completed: 'مكتملة',
+  hiatus: 'متوقفة مؤقتًا',
+  cancelled: 'ملغاة',
 };
 
 const LANG_LABEL = {
-  ar: 'ط§ظ„ط¹ط±ط¨ظٹط©',
-  en: 'ط§ظ„ط¥ظ†ط¬ظ„ظٹط²ظٹط©',
-  ja: 'ط§ظ„ظٹط§ط¨ط§ظ†ظٹط©',
-  ko: 'ط§ظ„ظƒظˆط±ظٹط©',
-  zh: 'ط§ظ„طµظٹظ†ظٹط©',
+  ar: 'العربية',
+  en: 'الإنجليزية',
+  ja: 'اليابانية',
+  ko: 'الكورية',
+  zh: 'الصينية',
 };
 
 function langLabel(code) {
-  return LANG_LABEL[code] || (code ? String(code).toUpperCase() : 'â€”');
+  return LANG_LABEL[code] || (code ? String(code).toUpperCase() : '—');
 }
 
 function coverNode(manga) {
@@ -146,7 +199,7 @@ function coverNode(manga) {
   if (!src) return fallback();
   const img = el('img', {
     src,
-    alt: `ط؛ظ„ط§ظپ ${title}`,
+    alt: `غلاف ${title}`,
     loading: 'lazy',
     onerror: (e) => {
       const imgEl = e.currentTarget;
@@ -165,20 +218,211 @@ function progressBar(pct) {
 
 function fmtBytes(n) {
   const v = Number(n) || 0;
-  if (v < 1024) return `${v} ط¨ط§ظٹطھ`;
-  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} ظƒ.ط¨`;
-  if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} ظ….ط¨`;
-  return `${(v / (1024 * 1024 * 1024)).toFixed(2)} ط؛.ط¨`;
+  if (v < 1024) return `${v} بايت`;
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} ك.ب`;
+  if (v < 1024 * 1024 * 1024) return `${(v / (1024 * 1024)).toFixed(1)} م.ب`;
+  return `${(v / (1024 * 1024 * 1024)).toFixed(2)} غ.ب`;
 }
 
-function notifyUser(title, body) {
+function notifyUser(title, body, opts = {}) {
+  // Inside the Android app use the native notification bridge when present.
+  try {
+    if (window.HibrAndroid && typeof window.HibrAndroid.notify === 'function') {
+      window.HibrAndroid.notify(String(title || 'حِبْر'), String(body || ''));
+      return;
+    }
+  } catch {
+    /* fall back to the browser Notification API */
+  }
   try {
     if ('Notification' in window && Notification.permission === 'granted') {
-      new Notification(title, { body, icon: '/icon-192.png', lang: 'ar', dir: 'rtl' });
+      const n = new Notification(title, { body, icon: '/icon-192.png', lang: 'ar', dir: 'rtl', tag: opts.tag });
+      n.onclick = () => {
+        try { window.focus(); n.close(); } catch { /* */ }
+      };
     }
   } catch {
     /* notifications are best-effort */
   }
+}
+
+/* --------------------------------------------------------------------------
+   Offline chapter store (IndexedDB)
+   Saved pages live on the device and are used by the reader when the server is
+   unreachable (or instantly when available).
+   -------------------------------------------------------------------------- */
+
+const offlineDb = (() => {
+  let dbPromise = null;
+  const pageKey = (chapterId, version, index) => `${Number(chapterId)}|${version}|${index}`;
+
+  function open() {
+    if (!('indexedDB' in window)) return Promise.reject(new Error('التخزين المحلي غير مدعوم'));
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
+      let req;
+      try {
+        req = indexedDB.open('hibr-offline', 1);
+      } catch (e) {
+        reject(e);
+        return;
+      }
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains('chapters')) db.createObjectStore('chapters', { keyPath: 'id' });
+        if (!db.objectStoreNames.contains('pages')) db.createObjectStore('pages', { keyPath: 'key' });
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error || new Error('تعذّر فتح التخزين المحلي'));
+    });
+    dbPromise.catch(() => { dbPromise = null; });
+    return dbPromise;
+  }
+
+  function tx(store, mode, fn) {
+    return open().then((db) => new Promise((resolve, reject) => {
+      let result;
+      try {
+        const t = db.transaction(store, mode);
+        const os = t.objectStore(store);
+        result = fn(os, t);
+        t.oncomplete = () => {
+          try {
+            resolve(result && typeof result === 'object' && 'result' in result ? result.result : result);
+          } catch {
+            resolve(undefined);
+          }
+        };
+        t.onerror = () => reject(t.error || new Error('خطأ في التخزين المحلي'));
+        t.onabort = () => reject(t.error || new Error('أُلغيت عملية التخزين'));
+      } catch (e) {
+        reject(e);
+      }
+    }));
+  }
+
+  return {
+    pageKey,
+    async putChapter(meta) {
+      return tx('chapters', 'readwrite', (os) => os.put(meta));
+    },
+    async getChapter(id) {
+      return tx('chapters', 'readonly', (os) => os.get(Number(id)));
+    },
+    async listChapters() {
+      return tx('chapters', 'readonly', (os) => os.getAll());
+    },
+    async deleteChapter(id) {
+      const cid = Number(id);
+      await tx('pages', 'readwrite', (os) => {
+        try {
+          os.delete(IDBKeyRange.bound(`${cid}|`, `${cid}|\uffff`));
+        } catch {
+          /* ignore range errors */
+        }
+      });
+      return tx('chapters', 'readwrite', (os) => os.delete(cid));
+    },
+    async putPage(chapterId, version, index, blob) {
+      const cid = Number(chapterId);
+      return tx('pages', 'readwrite', (os) => os.put({
+        key: pageKey(cid, version, index), chapterId: cid, version, index, blob, size: blob.size || 0,
+      }));
+    },
+    async getPages(chapterId, version) {
+      const cid = Number(chapterId);
+      return tx('pages', 'readonly', (os) => os.getAll(IDBKeyRange.bound(`${cid}|${version}|`, `${cid}|${version}|\uffff`)));
+    },
+  };
+})();
+
+async function loadOfflineUrls(chapterId) {
+  if (!('indexedDB' in window)) return null;
+  let meta = null;
+  try {
+    meta = await offlineDb.getChapter(chapterId);
+  } catch {
+    meta = null;
+  }
+  if (!meta) return null;
+  const versions = {};
+  const urls = [];
+  for (const v of meta.versions || []) {
+    let rows = [];
+    try {
+      rows = await offlineDb.getPages(chapterId, v);
+    } catch {
+      rows = [];
+    }
+    rows = (rows || []).filter((r) => r && r.blob).sort((a, b) => a.index - b.index);
+    if (!rows.length) continue;
+    const list = [];
+    for (const r of rows) list[r.index] = URL.createObjectURL(r.blob);
+    versions[v] = list;
+    urls.push(...list.filter(Boolean));
+  }
+  if (!urls.length) return null;
+  return { meta, versions, urls };
+}
+
+function attachReaderOffline(reader, offline) {
+  if (reader.offlineUrls && reader.offlineUrls.length) {
+    for (const u of reader.offlineUrls) {
+      try { URL.revokeObjectURL(u); } catch { /* */ }
+    }
+  }
+  reader.offline = offline || null;
+  reader.offlineUrls = offline ? offline.urls : [];
+}
+
+/* --------------------------------------------------------------------------
+   Server notifications (new chapters, finished translations)
+   -------------------------------------------------------------------------- */
+
+const notifState = { unread: 0, polling: false, lastId: 0 };
+
+function updateNotifBadge() {
+  const badge = document.getElementById('notif-badge');
+  if (!badge) return;
+  badge.textContent = notifState.unread > 9 ? '9+' : String(notifState.unread || 0);
+  badge.classList.toggle('hidden', !notifState.unread);
+}
+
+async function pollNotifications() {
+  if (notifState.polling) return;
+  notifState.polling = true;
+  try {
+    let last = 0;
+    try {
+      last = Number(localStorage.getItem('hibr.notif.last') || 0) || 0;
+    } catch {
+      last = 0;
+    }
+    const first = last === 0;
+    const d = await api('/notifications' + (first ? '?limit=20' : `?after_id=${last}`));
+    const items = (d.items || []).slice().sort((a, b) => a.id - b.id);
+    let newest = last;
+    const now = Date.now();
+    for (const it of items) {
+      newest = Math.max(newest, it.id);
+      if (it.id <= last) continue;
+      if (first) {
+        // First run on this device: only announce recent unread events.
+        if (it.read) continue;
+        if (it.created_at && now - new Date(it.created_at).getTime() > 24 * 3600 * 1000) continue;
+      }
+      notifyUser(it.title || 'حِبْر', it.body || '', { tag: `hibr-${it.kind}-${it.id}` });
+    }
+    if (newest > last) {
+      try { localStorage.setItem('hibr.notif.last', String(newest)); } catch { /* */ }
+    }
+    notifState.lastId = newest;
+    notifState.unread = Number(d.unread) || 0;
+    updateNotifBadge();
+  } catch {
+    /* offline or PIN pending: try again next tick */
+  }
+  notifState.polling = false;
 }
 
 function mountModal(modal) {
@@ -199,12 +443,12 @@ function mountModal(modal) {
 }
 
 const JOB_STATUS_LABEL = {
-  queued: 'ظپظٹ ط§ظ„ط§ظ†طھط¸ط§ط±',
-  running: 'ظ‚ظٹط¯ ط§ظ„طھظ†ظپظٹط°',
-  done: 'ط§ظƒطھظ…ظ„',
-  failed: 'ظپط´ظ„',
-  cancelled: 'ط£ظڈظ„ط؛ظٹ',
-  paused: 'ظ…ظˆظ‚ظˆظپ ظ…ط¤ظ‚طھظ‹ط§',
+  queued: 'في الانتظار',
+  running: 'قيد التنفيذ',
+  done: 'اكتمل',
+  failed: 'فشل',
+  cancelled: 'أُلغي',
+  paused: 'موقوف مؤقتًا',
 };
 
 function modalHeader(title, subtitle) {
@@ -213,7 +457,7 @@ function modalHeader(title, subtitle) {
       el('h2', { class: 'modal-title' }, title),
       subtitle ? el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, subtitle) : null
     ),
-    el('button', { class: 'modal-close', type: 'button', 'aria-label': 'ط¥ط؛ظ„ط§ظ‚', onclick: closeModal }, icon('x'))
+    el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
   );
 }
 
@@ -234,7 +478,16 @@ const state = {
     filter: 'all',
     sortBy: localStorage.getItem('hibr.sort') || 'recent',
   },
-  search: { q: '', loading: false, results: null, error: null, adding: {}, seq: 0 },
+  search: {
+    q: '',
+    source: localStorage.getItem('hibr.source') === 'asq' ? 'asq' : 'mangadex',
+    resultsSource: 'mangadex',
+    loading: false,
+    results: null,
+    error: null,
+    adding: {},
+    seq: 0,
+  },
   detail: null,
   detailPollTimer: null,
   reader: null,
@@ -284,7 +537,7 @@ function render() {
    -------------------------------------------------------------------------- */
 
 function renderLibraryView() {
-  document.title = 'ط­ظگط¨ظ’ط± â€” ظ…ظƒطھط¨طھظƒ ظ…ظ† ط§ظ„ظ…ط§ظ†ط؛ط§';
+  document.title = 'حِبْر — مكتبتك من المانغا';
   const app = document.getElementById('app');
   const region = el('div', { id: 'library-region' });
   const view = el('div', { class: 'view' }, renderHero(), region);
@@ -294,13 +547,16 @@ function renderLibraryView() {
 }
 
 function renderHero() {
+  const source = state.search.source === 'asq' ? 'asq' : 'mangadex';
+  const isAsq = source === 'asq';
   const input = el('input', {
     type: 'search',
     id: 'search-input',
-    placeholder: 'ط§ط¨ط­ط« ط¹ظ† ظ…ط§ظ†ط؛ط§ ط¨ط§ظ„ط¹ظ†ظˆط§ظ†â€¦ (ظ…ط«ط§ظ„: One Piece)',
+    placeholder: isAsq ? 'ابحث عن مانغا مترجمة للعربية… (مثال: ون بيس)' : 'ابحث عن مانغا بالعنوان… (مثال: One Piece)',
     autocomplete: 'off',
-    'aria-label': 'ط¨ط­ط« ط¹ظ† ظ…ط§ظ†ط؛ط§',
+    'aria-label': 'بحث عن مانغا',
     value: state.search.q || '',
+    oninput: (e) => { state.search.q = e.target.value; },
     onkeydown: (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
@@ -308,8 +564,24 @@ function renderHero() {
       }
     },
   });
-  const searchBtn = el('button', { class: 'btn btn-primary btn-lg', type: 'button', 'aria-label': 'ط§ط¨ط­ط«', onclick: () => doSearch(input.value) }, icon('search'), el('span', {}, 'ط§ط¨ط­ط«'));
-  const quick = ['One Piece', 'Solo Leveling', 'Berserk', 'Jujutsu Kaisen', 'Fullmetal Alchemist'].map((q) =>
+  const searchBtn = el('button', { class: 'btn btn-primary btn-lg', type: 'button', 'aria-label': 'ابحث', onclick: () => doSearch(input.value) }, icon('search'), el('span', {}, 'ابحث'));
+  const sourceToggle = el('div', { class: 'source-toggle', role: 'tablist', 'aria-label': 'مصدر البحث' },
+    [
+      ['mangadex', 'MangaDex', 'المصدر الرسمي — فصول عربية وإنجليزية'],
+      ['asq', 'العاشق (عربي)', 'ترجمات عربية من موقع العاشق'],
+    ].map(([key, label, title]) => el('button', {
+      type: 'button',
+      role: 'tab',
+      class: 'source-tab' + (source === key ? ' active' : ''),
+      title,
+      'aria-selected': source === key ? 'true' : 'false',
+      onclick: () => setSearchSource(key),
+    }, label))
+  );
+  const quickWords = isAsq
+    ? ['ون بيس', 'هجوم العمالقة', 'قاتل الشياطين', 'ناروتو', 'بليتش']
+    : ['One Piece', 'Solo Leveling', 'Berserk', 'Jujutsu Kaisen', 'Fullmetal Alchemist'];
+  const quick = quickWords.map((q) =>
     el('button', {
       class: 'quick-chip',
       type: 'button',
@@ -323,25 +595,50 @@ function renderHero() {
   return el(
     'section',
     { class: 'hero' },
-    el('div', { class: 'hero-eyebrow' }, 'ظ‚ط§ط±ط¦ ظ…ط§ظ†ط؛ط§ ط¹ط±ط¨ظٹ آ· ظٹط¹ظ…ظ„ ظ…ط­ظ„ظٹظ‹ط§'),
-    el('h1', { class: 'hero-title' }, 'ظ…ظƒطھط¨طھظƒ ظ…ظ† ط§ظ„ظ…ط§ظ†ط؛ط§طŒ ', el('em', {}, 'طھظڈطھط±ط¬ظ… ط¥ظ„ظٹظƒ'), ' طھظ„ظ‚ط§ط¦ظٹظ‹ط§.'),
-    el('p', { class: 'hero-sub' }, 'ط£ط¶ظپ ط£ظٹ ظ…ط§ظ†ط؛ط§ ظ…ظ† MangaDex ظˆط§طھط±ظƒ ط§ظ„ط¨ط§ظ‚ظٹ ط¹ظ„ظٹظ†ط§: ظ†ط±ط§ظ‚ط¨ ط§ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط©طŒ ظ†طھط±ط¬ظ… ط§ظ„ط­ظˆط§ط± ط¥ظ„ظ‰ ط§ظ„ط¹ط±ط¨ظٹط© ط¯ط§ط®ظ„ ط§ظ„ظپظ‚ط§ط¹ط§طھطŒ ظˆظ†ط¶ط¹ظ‡ط§ ط¬ط§ظ‡ط²ط© ظ„ظ„ظ‚ط±ط§ط،ط©.'),
+    el('div', { class: 'hero-eyebrow' }, 'قارئ مانغا عربي · يعمل محليًا'),
+    el('h1', { class: 'hero-title' }, 'مكتبتك من المانغا، ', el('em', {}, 'تُترجم إليك'), ' تلقائيًا.'),
+    el('p', { class: 'hero-sub' }, 'أضف أي مانغا من MangaDex أو من مصدر العاشق العربي واترك الباقي علينا: نراقب الفصول الجديدة، نترجم الحوار إلى العربية داخل الفقاعات، ونضعها جاهزة للقراءة.'),
+    sourceToggle,
     el('div', { class: 'searchbox' }, icon('search', 'search-ico'), input, searchBtn),
-    el('div', { class: 'quick-row' }, el('span', {}, 'ط¬ط±ظ‘ط¨:'), quick),
-    el('div', { class: 'hero-seal', 'aria-hidden': 'true' }, 'ط­ظگط¨ظ’ط±')
+    el('div', { class: 'quick-row' }, el('span', {}, 'جرّب:'), quick),
+    isAsq
+      ? el('p', { class: 'source-note' }, 'العاشق (3asq) موقع تجميع ترجمات عربية غير رسمي ولا علاقة له بـ MangaDex. المحتوى مملوك لأصحابه، وتُستخدم الروابط هنا للاستخدام الشخصي فقط؛ إن كنت في بلد لا يسمح بذلك فاكتفِ بـ MangaDex.')
+      : null,
+    el('div', { class: 'hero-seal', 'aria-hidden': 'true' }, 'حِبْر')
   );
+}
+
+function setSearchSource(key) {
+  const next = key === 'asq' ? 'asq' : 'mangadex';
+  if (next === state.search.source) return;
+  state.search.source = next;
+  try { localStorage.setItem('hibr.source', next); } catch { /* */ }
+  state.search.seq += 1;
+  state.search.results = null;
+  state.search.error = null;
+  state.search.loading = false;
+  state.search.resultsQuery = '';
+  const hero = document.querySelector('#app .view > .hero');
+  if (hero) hero.replaceWith(renderHero());
+  renderLibraryRegion();
+  if (state.route.name === 'library') {
+    const q = (state.search.q || '').trim();
+    if (q) doSearch(q);
+  }
 }
 
 async function doSearch(q) {
   const seq = ++state.search.seq;
+  const source = state.search.source === 'asq' ? 'asq' : 'mangadex';
   state.search.q = String(q || '').trim();
+  state.search.resultsSource = source;
   state.search.loading = true;
   state.search.error = null;
   state.search.results = null;
   state.search.resultsQuery = state.search.q;
   renderLibraryRegion();
   try {
-    const d = await api('/search?q=' + encodeURIComponent(state.search.q));
+    const d = await api('/search?q=' + encodeURIComponent(state.search.q) + '&source=' + encodeURIComponent(source));
     if (seq !== state.search.seq) return;
     state.search.results = d.results || [];
   } catch (e) {
@@ -379,13 +676,13 @@ function applyLibraryData(d, initial) {
     const old = prev[item.id];
     if (!initial && old) {
       if ((item.new_count || 0) > (old.new_count || 0)) {
-        notifyUser(`ظپطµظˆظ„ ط¬ط¯ظٹط¯ط© ظپظٹ آ«${label}آ»`, `ظ†ط²ظ„ ${item.new_count - old.new_count} ظپطµظ„ظ‹ط§ ط¬ط¯ظٹط¯ظ‹ط§.`);
+        notifyUser(`فصول جديدة في «${label}»`, `نزل ${item.new_count - old.new_count} فصلًا جديدًا.`);
       }
       if ((old.translating_count || 0) > 0 && (item.translating_count || 0) === 0) {
         if ((item.failed_count || 0) > (old.failed_count || 0)) {
-          notifyUser(`طھط¹ط°ظ‘ط±طھ ط§ظ„طھط±ط¬ظ…ط© ظپظٹ آ«${label}آ»`, 'ط§ظپطھط­ طµظپط­ط© ط§ظ„ظ…ط§ظ†ط؛ط§ ظ„ظ…ط±ط§ط¬ط¹ط© ط§ظ„ظپطµظ„ ظˆط¥ط¹ط§ط¯ط© ط§ظ„ظ…ط­ط§ظˆظ„ط©.');
+          notifyUser(`تعذّرت الترجمة في «${label}»`, 'افتح صفحة المانغا لمراجعة الفصل وإعادة المحاولة.');
         } else {
-          notifyUser(`ط§ظƒطھظ…ظ„طھ ط§ظ„طھط±ط¬ظ…ط© ظپظٹ آ«${label}آ»`, old.translating_number ? `ط§ظ„ظپطµظ„ ${old.translating_number} ط¬ط§ظ‡ط² ظ„ظ„ظ‚ط±ط§ط،ط©.` : 'ط§ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط© ط¬ط§ظ‡ط²ط© ظ„ظ„ظ‚ط±ط§ط،ط©.');
+          notifyUser(`اكتملت الترجمة في «${label}»`, old.translating_number ? `الفصل ${old.translating_number} جاهز للقراءة.` : 'الفصول الجديدة جاهزة للقراءة.');
         }
       }
     }
@@ -453,11 +750,17 @@ function renderLibraryRegion() {
 function renderSearchSection() {
   const s = state.search;
   const wrap = el('section', {});
+  const asqSearch = s.resultsSource === 'asq';
+  const heading = s.loading
+    ? (asqSearch && !s.resultsQuery ? 'جارٍ جلب أحدث إصدارات العاشق…' : 'جارٍ البحث…')
+    : (s.resultsQuery
+      ? `نتائج البحث${asqSearch ? ' في العاشق' : ''} عن «${s.resultsQuery}»`
+      : (asqSearch ? 'أحدث المانغا المترجمة في العاشق' : 'نتائج البحث'));
   const head = el('div', { class: 'section-head' },
-    el('h2', { class: 'section-title' }, s.loading ? 'ط¬ط§ط±ظچ ط§ظ„ط¨ط­ط«â€¦' : `ظ†طھط§ط¦ط¬ ط§ظ„ط¨ط­ط«${s.resultsQuery ? ` ط¹ظ† آ«${s.resultsQuery}آ»` : ''}`,
-      !s.loading && s.results ? el('span', { class: 'section-count' }, `${s.results.length} ظ†طھظٹط¬ط©`) : null),
+    el('h2', { class: 'section-title' }, heading,
+      !s.loading && s.results ? el('span', { class: 'section-count' }, `${s.results.length} نتيجة`) : null),
     el('div', { class: 'section-actions' },
-      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: clearSearch }, icon('arrow-right'), 'ط§ظ„ط¹ظˆط¯ط© ط¥ظ„ظ‰ ط§ظ„ظ…ظƒطھط¨ط©'))
+      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: clearSearch }, icon('arrow-right'), 'العودة إلى المكتبة'))
   );
   wrap.append(head);
 
@@ -468,13 +771,14 @@ function renderSearchSection() {
     return wrap;
   }
   if (s.error) {
-    wrap.append(el('div', { class: 'error-box' }, icon('alert'), el('div', {}, `ظپط´ظ„ ط§ظ„ط¨ط­ط«: ${s.error}`),
-      el('button', { class: 'btn btn-sm', type: 'button', style: { marginInlineStart: 'auto' }, onclick: () => doSearch(s.q) }, icon('sync'), 'ط¥ط¹ط§ط¯ط© ط§ظ„ظ…ط­ط§ظˆظ„ط©')));
+    wrap.append(el('div', { class: 'error-box' }, icon('alert'), el('div', {}, `فشل البحث: ${s.error}`),
+      el('button', { class: 'btn btn-sm', type: 'button', style: { marginInlineStart: 'auto' }, onclick: () => doSearch(s.q) }, icon('sync'), 'إعادة المحاولة')));
     return wrap;
   }
   const results = s.results || [];
   if (!results.length) {
-    wrap.append(el('div', { class: 'empty' }, el('div', { class: 'empty-art' }, 'طں'), el('h3', {}, 'ظ„ط§ طھظˆط¬ط¯ ظ†طھط§ط¦ط¬'), el('p', {}, 'ط¬ط±ظ‘ط¨ ظƒطھط§ط¨ط© ط¬ط²ط، ظ…ظ† ط§ظ„ط¹ظ†ظˆط§ظ† ط£ظˆ ط§ظ„ط§ط³ظ… ط¨ط§ظ„ط¥ظ†ط¬ظ„ظٹط²ظٹط©.')));
+    wrap.append(el('div', { class: 'empty' }, el('div', { class: 'empty-art' }, '؟'), el('h3', {}, 'لا توجد نتائج'),
+      el('p', {}, asqSearch ? 'جرّب اسم المانغا بالعربية أو بالإنجليزية، أو بدّل إلى MangaDex.' : 'جرّب كتابة جزء من العنوان أو الاسم بالإنجليزية.')));
     return wrap;
   }
   const grid = el('div', { class: 'manga-grid' });
@@ -488,12 +792,14 @@ function renderSearchCard(item) {
   const inLib = Boolean(item.in_library);
   const title = displayTitle(item);
   const card = el('article', { class: 'manga-card result-card' });
+  const isArabicSource = item.source === 'asq';
   const cover = el('div', { class: 'cover-wrap' }, coverNode(item),
-    inLib ? el('span', { class: 'badge' }, icon('check'), 'ظپظٹ ط§ظ„ظ…ظƒطھط¨ط©') : null);
+    inLib ? el('span', { class: 'badge' }, icon('check'), 'في المكتبة') : null,
+    isArabicSource ? el('span', { class: 'badge badge-ar' }, 'ترجمة عربية') : null);
 
   let action;
   if (inLib) {
-    action = el('a', { class: 'btn btn-dark btn-sm', href: `#/manga/${encodeURIComponent(item.id)}`, onclick: (e) => e.stopPropagation() }, icon('book'), 'ظپطھط­ ط§ظ„طµظپط­ط©');
+    action = el('a', { class: 'btn btn-dark btn-sm', href: `#/manga/${encodeURIComponent(item.id)}`, onclick: (e) => e.stopPropagation() }, icon('book'), 'فتح الصفحة');
   } else {
     action = el('button', {
       class: 'btn btn-primary btn-sm',
@@ -503,7 +809,7 @@ function renderSearchCard(item) {
         e.stopPropagation();
         addManga(item);
       },
-    }, adding ? el('div', { class: 'spinner', style: { width: '15px', height: '15px', borderWidth: '2px' } }) : icon('plus'), adding ? 'ط¬ط§ط±ظچ ط§ظ„ط¥ط¶ط§ظپط©â€¦' : 'ط£ط¶ظپ ط¥ظ„ظ‰ ط§ظ„ظ…ظƒطھط¨ط©');
+    }, adding ? el('div', { class: 'spinner', style: { width: '15px', height: '15px', borderWidth: '2px' } }) : icon('plus'), adding ? 'جارٍ الإضافة…' : 'أضف إلى المكتبة');
   }
 
   const tags = (item.tags || []).slice(0, 3);
@@ -516,7 +822,7 @@ function renderSearchCard(item) {
       item.status ? (MANGA_STATUS[item.status] || item.status) : null,
     ),
     el('div', { class: 'result-tags' }, tags.map((t) => el('span', { class: 'tag-mini' }, t))),
-    el('p', { class: 'result-desc' }, (item.description || '').replace(/\s+/g, ' ').trim() || 'ظ„ط§ ظٹظˆط¬ط¯ ظˆطµظپ ظ…طھط§ط­.'),
+    el('p', { class: 'result-desc' }, (item.description || '').replace(/\s+/g, ' ').trim() || 'لا يوجد وصف متاح.'),
     el('div', { class: 'result-actions' }, action)
   );
   return card;
@@ -527,10 +833,10 @@ async function addManga(item) {
   state.search.adding[item.id] = true;
   renderLibraryRegion();
   try {
-    const detail = await api('/library', { method: 'POST', body: { manga_id: item.id } });
+    const detail = await api('/library', { method: 'POST', body: { manga_id: item.id, source: item.source || undefined } });
     item.in_library = true;
     const added = detail.sync_result && detail.sync_result.added;
-    toast(added ? `ط£ظڈط¶ظٹظپطھ آ«${displayTitle(detail)}آ» ظ…ط¹ ${added} ظپطµظ„ظ‹ط§ ط¥ظ„ظ‰ ظ…ظƒطھط¨طھظƒ.` : `ط£ظڈط¶ظٹظپطھ آ«${displayTitle(detail)}آ» ط¥ظ„ظ‰ ط§ظ„ظ…ظƒطھط¨ط©.`, 'success');
+    toast(added ? `أُضيفت «${displayTitle(detail)}» مع ${added} فصلًا إلى مكتبتك.` : `أُضيفت «${displayTitle(detail)}» إلى المكتبة.`, 'success');
     delete state.search.adding[item.id];
     loadLibrary();
   } catch (e) {
@@ -550,19 +856,19 @@ function renderContinueSection(items) {
     strip.append(el('a', {
       class: 'continue-card',
       href: `#/read/${it.chapter_id}`,
-      title: `ظ…طھط§ط¨ط¹ط© ظ‚ط±ط§ط،ط© ${displayTitle(it)}`,
+      title: `متابعة قراءة ${displayTitle(it)}`,
     },
       el('div', { class: 'continue-cover' }, coverNode(it)),
       el('div', { class: 'continue-info' },
         el('div', { class: 'continue-manga' }, displayTitle(it)),
-        el('div', { class: 'continue-chapter' }, `ط§ظ„ظپطµظ„ ${it.number}${it.read ? ' آ· ط£ظڈظƒظ…ظ„ ط§ظ„ظ‚ط±ط§ط،ط©' : ''}`),
+        el('div', { class: 'continue-chapter' }, `الفصل ${it.number}${it.read ? ' · أُكمل القراءة' : ''}`),
         progressBar(pct),
-        el('div', { class: 'continue-meta' }, it.read ? 'ط£ط¹ط¯ ط§ظ„ظ‚ط±ط§ط،ط© ظ…ظ† ط§ظ„ط¨ط¯ط§ظٹط©' : `طھط§ط¨ط¹ ظ…ظ† ط§ظ„طµظپط­ط© ${current} ظ…ظ† ${total}`)
+        el('div', { class: 'continue-meta' }, it.read ? 'أعد القراءة من البداية' : `تابع من الصفحة ${current} من ${total}`)
       )
     ));
   }
   return el('div', { class: 'continue-section' },
-    el('h3', { class: 'subhead' }, icon('book'), 'ظ…طھط§ط¨ط¹ط© ط§ظ„ظ‚ط±ط§ط،ط©'),
+    el('h3', { class: 'subhead' }, icon('book'), 'متابعة القراءة'),
     strip
   );
 }
@@ -599,9 +905,9 @@ function renderLibraryGrid(items) {
   const visible = libraryVisibleItems(items);
   if (!visible.length) {
     return el('div', { class: 'empty', style: { padding: '34px 20px' } },
-      el('div', { class: 'empty-art' }, 'طں'),
-      el('h3', {}, 'ظ„ط§ طھظˆط¬ط¯ ظ†طھط§ط¦ط¬ ط¯ط§ط®ظ„ ط§ظ„ظ…ظƒطھط¨ط©'),
-      el('p', {}, 'ط¬ط±ظ‘ط¨ طھط¹ط¯ظٹظ„ ظƒظ„ظ…ط© ط§ظ„طھطµظپظٹط© ط£ظˆ ط¥ظ„ط؛ط§ط، ط§ظ„ظپظ„ط§طھط±.')
+      el('div', { class: 'empty-art' }, '؟'),
+      el('h3', {}, 'لا توجد نتائج داخل المكتبة'),
+      el('p', {}, 'جرّب تعديل كلمة التصفية أو إلغاء الفلاتر.')
     );
   }
   const grid = el('div', { class: 'manga-grid' });
@@ -621,18 +927,19 @@ function renderLibraryGrid(items) {
       },
     });
     const cover = el('div', { class: 'cover-wrap' }, coverNode(item));
-    if (item.new_count > 0) cover.append(el('span', { class: 'badge' }, `+${item.new_count} ط¬ط¯ظٹط¯`));
+    if (item.new_count > 0) cover.append(el('span', { class: 'badge' }, `+${item.new_count} جديد`));
+    if (item.source === 'asq') cover.append(el('span', { class: 'badge badge-ar', title: 'فصول مترجمة للعربية من مصدر العاشق' }, 'ترجمة عربية'));
     if (item.translating) {
       cover.append(el('div', { class: 'cover-progress' },
-        el('span', {}, item.translating.status === 'queued' ? `ط§ظ„ظپطµظ„ ${item.translating.number} ظپظٹ ط§ظ„ط§ظ†طھط¸ط§ط±` : `ط¬ط§ط±ظچ طھط±ط¬ظ…ط© ط§ظ„ظپطµظ„ ${item.translating.number}â€¦ ${item.translating.progress || 0}%`),
+        el('span', {}, item.translating.status === 'queued' ? `الفصل ${item.translating.number} في الانتظار` : `جارٍ ترجمة الفصل ${item.translating.number}… ${item.translating.progress || 0}%`),
         progressBar(item.translating.progress)
       ));
     }
     cover.append(el('button', {
       class: 'card-del',
       type: 'button',
-      title: 'ط¥ط²ط§ظ„ط© ظ…ظ† ط§ظ„ظ…ظƒطھط¨ط©',
-      'aria-label': `ط¥ط²ط§ظ„ط© ${displayTitle(item)} ظ…ظ† ط§ظ„ظ…ظƒطھط¨ط©`,
+      title: 'إزالة من المكتبة',
+      'aria-label': `إزالة ${displayTitle(item)} من المكتبة`,
       onclick: (e) => {
         e.stopPropagation();
         removeManga(item);
@@ -641,9 +948,9 @@ function renderLibraryGrid(items) {
 
     const latest = item.latest_chapter;
     const meta = [];
-    if (latest) meta.push(`ط¢ط®ط± ظپطµظ„ ${latest.number}`);
-    if (item.chapters_count) meta.push(`${item.chapters_count} ظپطµظ„ظ‹ط§`);
-    if (item.failed_count > 0) meta.push(`${item.failed_count} ظپط´ظ„`);
+    if (latest) meta.push(`آخر فصل ${latest.number}`);
+    if (item.chapters_count) meta.push(`${item.chapters_count} فصلًا`);
+    if (item.failed_count > 0) meta.push(`${item.failed_count} فشل`);
     card.append(cover,
       el('div', { class: 'manga-title', title: displayTitle(item) }, displayTitle(item)),
       el('div', { class: 'manga-meta' }, meta.flatMap((m, i) => (i ? [el('span', { class: 'dot' }), m] : [m])))
@@ -652,7 +959,7 @@ function renderLibraryGrid(items) {
       const pct = Math.round(100 * (item.chapters_read || 0) / item.chapters_count);
       card.append(el('div', { class: 'card-progress' },
         progressBar(pct),
-        el('span', {}, `ظ‚ظڈط±ط¦ ${item.chapters_read || 0} ظ…ظ† ${item.chapters_count}`)
+        el('span', {}, `قُرئ ${item.chapters_read || 0} من ${item.chapters_count}`)
       ));
     }
     grid.append(card);
@@ -666,10 +973,14 @@ function renderLibrarySection() {
   const section = el('section', {});
 
   const head = el('div', { class: 'section-head' },
-    el('h2', { class: 'section-title' }, 'ظ…ظƒطھط¨طھظƒ', items.length ? el('span', { class: 'section-count' }, `${items.length} ط¹ظ…ظ„`) : null),
+    el('h2', { class: 'section-title' }, 'مكتبتك', items.length ? el('span', { class: 'section-count' }, `${items.length} عمل`) : null),
     el('div', { class: 'section-actions' },
-      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { state.library.items = state.library.items || []; loadLibrary(); } }, icon('sync'), 'طھط­ط¯ظٹط«')));
+      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'إضافة عدة مانغا دفعة واحدة من روابط MangaDex أو العاشق', onclick: openImportModal }, icon('plus'), 'استيراد دفعة'),
+      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { state.library.items = state.library.items || []; loadLibrary(); } }, icon('sync'), 'تحديث')));
   section.append(head);
+
+  const importNote = state.library.importNote;
+  if (importNote) section.append(el('div', { class: 'error-box warn', style: { marginBottom: '12px' } }, icon('alert'), el('div', {}, importNote)));
 
   if (lib.error) {
     section.append(el('div', { class: 'error-box' }, icon('alert'), el('div', {}, lib.error)));
@@ -683,9 +994,9 @@ function renderLibrarySection() {
   }
   if (!items.length) {
     section.append(el('div', { class: 'empty' },
-      el('div', { class: 'empty-art' }, 'ط­'),
-      el('h3', {}, 'ظ…ظƒطھط¨طھظƒ ظپط§ط±ط؛ط© ط¨ط¹ط¯'),
-      el('p', {}, 'ط§ط¨ط­ط« ظپظٹ ط§ظ„ط£ط¹ظ„ظ‰ ط¹ظ† ظ…ط§ظ†ط؛ط§ ظˆط£ط¶ظپظ‡ط§طŒ ظˆط³ظ†طھظˆظ„ظ‰ ظ†ط­ظ† ظ…طھط§ط¨ط¹ط© ط§ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط© ظˆطھط±ط¬ظ…طھظ‡ط§ ط¥ظ„ظ‰ ط§ظ„ط¹ط±ط¨ظٹط© طھظ„ظ‚ط§ط¦ظٹظ‹ط§.')
+      el('div', { class: 'empty-art' }, 'ح'),
+      el('h3', {}, 'مكتبتك فارغة بعد'),
+      el('p', {}, 'ابحث في الأعلى عن مانغا وأضفها، وسنتولى نحن متابعة الفصول الجديدة وترجمتها إلى العربية تلقائيًا.')
     ));
     return section;
   }
@@ -695,7 +1006,7 @@ function renderLibrarySection() {
     const percent = Math.max(0, Math.min(100, Number(active.translating.progress) || 0));
     section.append(el('div', { class: 'activity-strip' },
       el('span', { class: 'pulse' }),
-      el('span', {}, `ط¬ط§ط±ظچ طھط±ط¬ظ…ط© ط§ظ„ظپطµظ„ ${active.translating.number} ظ…ظ† آ«${displayTitle(active)}آ»`),
+      el('span', {}, `جارٍ ترجمة الفصل ${active.translating.number} من «${displayTitle(active)}»`),
       progressBar(percent),
       el('span', { style: { fontWeight: 700, direction: 'ltr' } }, `${percent}%`)
     ));
@@ -713,8 +1024,8 @@ function renderLibrarySection() {
   const queryInput = el('input', {
     type: 'search',
     class: 'library-search',
-    placeholder: 'ط§ط¨ط­ط« ط¯ط§ط®ظ„ ظ…ظƒطھط¨طھظƒâ€¦',
-    'aria-label': 'ط¨ط­ط« ط¯ط§ط®ظ„ ط§ظ„ظ…ظƒطھط¨ط©',
+    placeholder: 'ابحث داخل مكتبتك…',
+    'aria-label': 'بحث داخل المكتبة',
     value: state.library.query || '',
     oninput: (e) => {
       state.library.query = e.target.value;
@@ -723,25 +1034,25 @@ function renderLibrarySection() {
   });
   const sortSelect = el('select', {
     class: 'library-sort',
-    'aria-label': 'طھط±طھظٹط¨ ط§ظ„ظ…ظƒطھط¨ط©',
+    'aria-label': 'ترتيب المكتبة',
     onchange: (e) => {
       state.library.sortBy = e.target.value;
       try { localStorage.setItem('hibr.sort', state.library.sortBy); } catch { /* */ }
       refreshGrid();
     },
   }, [
-    ['recent', 'ط§ظ„ط£ط­ط¯ط« ط¥ط¶ط§ظپط©'],
-    ['title', 'ط£ط¨ط¬ط¯ظٹظ‹ط§'],
-    ['progress', 'ط§ظ„ط£ظƒط«ط± ظ‚ط±ط§ط،ط©'],
-    ['chapters', 'ط§ظ„ط£ظƒط«ط± ظپطµظˆظ„ظ‹ط§'],
-    ['new', 'ط§ظ„ط£ظƒط«ط± ط¬ط¯ظٹط¯ظ‹ط§'],
+    ['recent', 'الأحدث إضافة'],
+    ['title', 'أبجديًا'],
+    ['progress', 'الأكثر قراءة'],
+    ['chapters', 'الأكثر فصولًا'],
+    ['new', 'الأكثر جديدًا'],
   ].map(([val, label]) => el('option', { value: val, selected: state.library.sortBy === val }, label)));
   const filters = [
-    ['all', 'ط§ظ„ظƒظ„'],
-    ['unread', 'ط؛ظٹط± ظ…ظ‚ط±ظˆط،ط©'],
-    ['new', 'ط¨ظ‡ط§ ط¬ط¯ظٹط¯'],
-    ['translating', 'ظ‚ظٹط¯ ط§ظ„طھط±ط¬ظ…ط©'],
-    ['failed', 'ط¨ظ‡ط§ ظپط´ظ„'],
+    ['all', 'الكل'],
+    ['unread', 'غير مقروءة'],
+    ['new', 'بها جديد'],
+    ['translating', 'قيد الترجمة'],
+    ['failed', 'بها فشل'],
   ];
   const chipRow = el('div', { class: 'filter-chips' }, filters.map(([key, label]) =>
     el('button', {
@@ -763,11 +1074,11 @@ function openManga(id) {
 }
 
 async function removeManga(item) {
-  const ok = window.confirm(`ط¥ط²ط§ظ„ط© آ«${displayTitle(item)}آ» ظ…ظ† ط§ظ„ظ…ظƒطھط¨ط©طں\nط³طھظڈط­ط°ظپ ط§ظ„ظپطµظˆظ„ ط§ظ„ظ…ط­ظ…ظ‘ظ„ط© ظˆط§ظ„طھط±ط¬ظ…ط§طھ ط§ظ„ظ…ط®ط²ظ†ط© ظ„ظ‡ط§.`);
+  const ok = window.confirm(`إزالة «${displayTitle(item)}» من المكتبة؟\nستُحذف الفصول المحمّلة والترجمات المخزنة لها.`);
   if (!ok) return;
   try {
     await api('/library/' + encodeURIComponent(item.id), { method: 'DELETE' });
-    toast('ط£ظڈط²ظٹظ„طھ ظ…ظ† ط§ظ„ظ…ظƒطھط¨ط©.', 'success');
+    toast('أُزيلت من المكتبة.', 'success');
     state.library.items = (state.library.items || []).filter((i) => i.id !== item.id);
     renderLibraryRegion();
     loadLibrary();
@@ -776,16 +1087,162 @@ async function removeManga(item) {
   }
 }
 
+function openImportModal() {
+  const ta = el('textarea', {
+    class: 'import-textarea',
+    dir: 'ltr',
+    rows: '7',
+    spellcheck: 'false',
+    placeholder: 'https://mangadex.org/title/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx\nhttps://3asq.online/manga/one-piece/\nأو المعرّفات مباشرة: 6f1e…  /  asq:one-piece',
+    'aria-label': 'روابط المانغا للاستيراد',
+  });
+  const resultBox = el('div', { class: 'import-results hidden' });
+  const startBtn = el('button', { class: 'btn btn-primary', type: 'button' }, icon('plus'), 'ابدأ الاستيراد');
+  startBtn.addEventListener('click', async () => {
+    const items = ta.value.split(/\s+/).map((x) => x.trim()).filter(Boolean);
+    if (!items.length) {
+      toast('ألصق رابطًا واحدًا على الأقل (رابط في كل سطر).', 'error');
+      ta.focus();
+      return;
+    }
+    startBtn.disabled = true;
+    startBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ الاستيراد… قد يستغرق دقائق');
+    try {
+      const res = await api('/library/import', { method: 'POST', body: { items } });
+      resultBox.classList.remove('hidden');
+      resultBox.replaceChildren(...(res.results || []).map((r) => {
+        const label = r.title || r.input || r.id;
+        if (r.status === 'imported') {
+          return el('div', { class: 'import-row ok' }, icon('check'),
+            el('span', {}, `أُضيفت «${label}» (${r.added || 0} فصلًا${r.queued ? `، ${r.queued} في قائمة الترجمة` : ''})`));
+        }
+        if (r.status === 'exists') {
+          return el('div', { class: 'import-row' }, icon('info'), el('span', {}, `«${label}» موجودة في المكتبة مسبقًا`));
+        }
+        return el('div', { class: 'import-row err' }, icon('alert'), el('span', {}, `${r.input}: ${r.error || 'فشل الاستيراد'}`));
+      }));
+      toast(res.imported ? `استُورد ${res.imported} عملًا جديدًا${res.existing ? `، و${res.existing} موجودة مسبقًا` : ''}.` : 'لم يُستورد أي عمل جديد.', res.imported ? 'success' : 'info');
+      if (res.imported) {
+        state.library.items = null;
+        loadLibrary();
+      }
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+    startBtn.disabled = false;
+    startBtn.replaceChildren(icon('plus'), 'ابدأ الاستيراد');
+  });
+  const modal = el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'import-title' },
+    el('div', { class: 'modal-head' },
+      el('div', {},
+        el('h2', { class: 'modal-title', id: 'import-title' }, 'استيراد دفعة من الروابط'),
+        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'الصق روابط MangaDex أو العاشق (أو معرّفاتها) — رابط واحد في كل سطر، حتى 50 رابطًا.')
+      ),
+      el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
+    ),
+    el('div', { class: 'modal-body' },
+      ta,
+      el('p', { class: 'modal-note', style: { marginTop: '8px' } }, 'تُجلب آخر الفصول لكل عمل وتُضاف إلى المكتبة. الفصول العربية تُقرأ مباشرة، والفصول الإنجليزية تُترجم تلقائيًا حسب إعداد «ترجمة الفصول الجديدة».'),
+      resultBox
+    ),
+    el('div', { class: 'modal-foot' },
+      el('span', { class: 'modal-note' }, 'روابط MangaDex الرسمية تبدأ بـ mangadex.org/title/‏، وروابط العاشق تبدأ بـ 3asq.online/manga/‏.'),
+      startBtn
+    )
+  );
+  mountModal(modal);
+  setTimeout(() => { try { ta.focus(); } catch { /* */ } }, 40);
+}
+
+/* --------------------------------------------------------------------------
+   Notifications center
+   -------------------------------------------------------------------------- */
+
+const NOTIF_ICON = {
+  new_chapter: 'book',
+  translation_done: 'check',
+  translation_failed: 'alert',
+};
+
+async function openNotifications() {
+  const body = el('div', { class: 'activity-list notif-list' }, el('span', { class: 'setting-help' }, 'جارٍ التحميل…'));
+  const markBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, icon('check'), 'تعليم الكل كمقروء');
+  let items = [];
+  const draw = () => {
+    body.replaceChildren();
+    if (!items.length) {
+      body.append(el('span', { class: 'setting-help' }, 'لا توجد إشعارات بعد. ستظهر هنا الفصول الجديدة واكتمال الترجمات.'));
+      return;
+    }
+    for (const it of items) {
+      const target = it.chapter_id && it.kind !== 'new_chapter'
+        ? `#/read/${it.chapter_id}`
+        : (it.manga_id ? `#/manga/${encodeURIComponent(it.manga_id)}` : null);
+      const row = el('div', { class: 'activity-item notif-item' + (it.read ? '' : ' is-unread') },
+        el('span', { class: 'chip ' + (it.kind === 'translation_failed' ? 'chip-failed' : it.kind === 'new_chapter' ? 'chip-new' : 'chip-ready') }, icon(NOTIF_ICON[it.kind] || 'bell')),
+        el('div', { class: 'activity-info' },
+          el('div', { class: 'activity-title' }, it.title || ''),
+          el('div', { class: 'activity-msg' }, it.body || ''),
+          target ? el('a', { class: 'notif-link', href: target, onclick: () => markRead([it.id]) }, it.kind === 'new_chapter' ? 'فتح صفحة المانغا' : 'فتح الفصل') : null
+        ),
+        el('span', { class: 'activity-time', dir: 'ltr' }, fmtDate(it.created_at))
+      );
+      body.append(row);
+    }
+  };
+  const markRead = async (ids, all = false) => {
+    try {
+      const res = await api('/notifications/read', { method: 'POST', body: all ? { all: true } : { ids } });
+      items = res.items || items;
+      notifState.unread = Number(res.unread) || 0;
+      updateNotifBadge();
+      draw();
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+  };
+  markBtn.addEventListener('click', async () => {
+    markBtn.disabled = true;
+    await markRead([], true);
+    markBtn.disabled = false;
+    closeModal();
+    toast('عُلّمت كل الإشعارات كمقروءة.', 'success');
+  });
+  const modal = el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'notif-title' },
+    el('div', { class: 'modal-head' },
+      el('div', {},
+        el('h2', { class: 'modal-title', id: 'notif-title' }, 'الإشعارات'),
+        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'الفصول الجديدة في مكتبتك واكتمال الترجمات — محفوظة على الخادم وتصلك أيضًا على الهاتف.')
+      ),
+      el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
+    ),
+    el('div', { class: 'modal-body' }, body),
+    el('div', { class: 'modal-foot' },
+      el('span', { class: 'modal-note' }, 'تُحدَّث القائمة تلقائيًا كل بضع ثوانٍ أثناء فتح التطبيق.'),
+      markBtn)
+  );
+  mountModal(modal);
+  try {
+    const d = await api('/notifications?limit=40');
+    items = d.items || [];
+    notifState.unread = Number(d.unread) || 0;
+    updateNotifBadge();
+    draw();
+  } catch (e) {
+    body.replaceChildren(el('span', { class: 'setting-help' }, e.message));
+  }
+}
+
 /* --------------------------------------------------------------------------
    Manga detail view
    -------------------------------------------------------------------------- */
 
 async function renderDetailView() {
-  document.title = 'ط­ظگط¨ظ’ط± â€” طھظپط§طµظٹظ„ ط§ظ„ظ…ط§ظ†ط؛ط§';
+  document.title = 'حِبْر — تفاصيل المانغا';
   const app = document.getElementById('app');
   const id = state.route.id;
-  const back = el('div', { class: 'detail-top' }, el('a', { class: 'btn btn-ghost btn-sm', href: '#/' }, icon('arrow-right'), 'ط§ظ„ظ…ظƒطھط¨ط©'));
-  app.replaceChildren(el('div', { class: 'view' }, back, el('div', { class: 'loading-block' }, el('div', { class: 'spinner' }), 'ط¬ط§ط±ظچ طھط­ظ…ظٹظ„ ط§ظ„ظ…ط§ظ†ط؛ط§â€¦')));
+  const back = el('div', { class: 'detail-top' }, el('a', { class: 'btn btn-ghost btn-sm', href: '#/' }, icon('arrow-right'), 'المكتبة'));
+  app.replaceChildren(el('div', { class: 'view' }, back, el('div', { class: 'loading-block' }, el('div', { class: 'spinner' }), 'جارٍ تحميل المانغا…')));
   state.detail = null;
   try {
     const d = await api('/library/' + encodeURIComponent(id));
@@ -802,7 +1259,7 @@ async function renderDetailView() {
 function drawDetail() {
   const d = state.detail;
   if (!d) return;
-  document.title = `${displayTitle(d)} â€” ط­ظگط¨ظ’ط±`;
+  document.title = `${displayTitle(d)} — حِبْر`;
   const app = document.getElementById('app');
   const y = window.scrollY;
   app.replaceChildren(buildDetailView(d));
@@ -832,12 +1289,14 @@ function scheduleDetailPoll() {
 function buildDetailView(d) {
   const view = el('div', { class: 'view' });
   view.append(el('div', { class: 'detail-top' },
-    el('a', { class: 'btn btn-ghost btn-sm', href: '#/' }, icon('arrow-right'), 'ط§ظ„ظ…ظƒطھط¨ط©'),
-    el('span', { class: 'chip chip-soft' }, d.last_checked_at ? `ط¢ط®ط± ظپط­طµ: ${fmtDate(d.last_checked_at)}` : 'ظ„ظ… ظٹظڈظپط­طµ ط¨ط¹ط¯')
+    el('a', { class: 'btn btn-ghost btn-sm', href: '#/' }, icon('arrow-right'), 'المكتبة'),
+    el('span', { class: 'chip chip-soft' }, d.last_checked_at ? `آخر فحص: ${fmtDate(d.last_checked_at)}` : 'لم يُفحص بعد')
   ));
 
   // ---- hero ----
+  const isArabicSource = d.source === 'asq';
   const chips = [];
+  if (isArabicSource) chips.push(el('span', { class: 'chip chip-ready', title: 'فصول هذا العمل مترجمة للعربية من مصدر العاشق' }, 'ترجمة عربية · العاشق'));
   if (d.year) chips.push(el('span', { class: 'chip chip-lang' }, d.year));
   if (d.status) chips.push(el('span', { class: 'chip chip-lang' }, MANGA_STATUS[d.status] || d.status));
   (d.tags || []).slice(0, 6).forEach((t) => chips.push(el('span', { class: 'chip chip-soft' }, t)));
@@ -847,10 +1306,10 @@ function buildDetailView(d) {
   if (desc) {
     descNode = el('p', { class: 'detail-desc clamped' }, desc);
     if (desc.length > 260) {
-      const toggle = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', style: { padding: '2px 8px', marginTop: '4px' } }, 'ظ‚ط±ط§ط،ط© ط§ظ„ظ…ط²ظٹط¯');
+      const toggle = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', style: { padding: '2px 8px', marginTop: '4px' } }, 'قراءة المزيد');
       toggle.addEventListener('click', () => {
         const clamped = descNode.classList.toggle('clamped');
-        toggle.textContent = clamped ? 'ظ‚ط±ط§ط،ط© ط§ظ„ظ…ط²ظٹط¯' : 'ط£ظ‚ظ„';
+        toggle.textContent = clamped ? 'قراءة المزيد' : 'أقل';
       });
       descNode = el('div', {}, descNode, toggle);
     }
@@ -862,7 +1321,7 @@ function buildDetailView(d) {
     try {
       const fresh = await api('/library/' + encodeURIComponent(d.id), { method: 'PATCH', body: { auto_translate: autoSwitch.checked } });
       state.detail = { ...state.detail, ...fresh };
-      toast(autoSwitch.checked ? 'ط³طھظڈطھط±ط¬ظ… ط§ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط© طھظ„ظ‚ط§ط¦ظٹظ‹ط§.' : 'ط£ظڈظˆظ‚ظپطھ ط§ظ„طھط±ط¬ظ…ط© ط§ظ„طھظ„ظ‚ط§ط¦ظٹط© ظ„ظ‡ط°ظ‡ ط§ظ„ظ…ط§ظ†ط؛ط§.', 'success');
+      toast(autoSwitch.checked ? 'ستُترجم الفصول الجديدة تلقائيًا.' : 'أُوقفت الترجمة التلقائية لهذه المانغا.', 'success');
     } catch (e) {
       autoSwitch.checked = !autoSwitch.checked;
       toast(e.message, 'error');
@@ -870,34 +1329,36 @@ function buildDetailView(d) {
     autoSwitch.disabled = false;
   });
 
-  const syncBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => syncNow(syncBtn) }, icon('sync'), 'ظ…ط²ط§ظ…ظ†ط© ط§ظ„ط¢ظ†');
-  const delBtn = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', onclick: () => removeFromDetail(d) }, icon('trash'), 'ط¥ط²ط§ظ„ط©');
+  const syncBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => syncNow(syncBtn) }, icon('sync'), 'مزامنة الآن');
+  const delBtn = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', onclick: () => removeFromDetail(d) }, icon('trash'), 'إزالة');
   const untranslated = Number(d.stats.untranslated) || 0;
   const bulkBtn = el('button', {
     class: 'btn btn-ghost btn-sm',
     type: 'button',
-    title: 'ط¥ط¶ط§ظپط© ظƒظ„ ط§ظ„ظپطµظˆظ„ ط؛ظٹط± ط§ظ„ظ…طھط±ط¬ظ…ط© ط¥ظ„ظ‰ ظ‚ط§ط¦ظ…ط© ط§ظ„طھط±ط¬ظ…ط© (ط¨ط£ظˆظ„ظˆظٹط© ط®ظ„ظپظٹط©)',
+    title: 'إضافة كل الفصول غير المترجمة إلى قائمة الترجمة (بأولوية خلفية)',
     disabled: untranslated === 0,
     onclick: () => bulkTranslate(d),
-  }, icon('translate'), untranslated ? `طھط±ط¬ظ…ط© ط؛ظٹط± ط§ظ„ظ…طھط±ط¬ظ… (${untranslated})` : 'ظƒظ„ ط§ظ„ظپطµظˆظ„ ظ…طھط±ط¬ظ…ط©');
+  }, icon('translate'), untranslated ? `ترجمة غير المترجم (${untranslated})` : 'كل الفصول مترجمة');
   const moreBtn = el('button', {
     class: 'btn btn-ghost btn-sm',
     type: 'button',
-    title: 'ط¬ظ„ط¨ ظپطµظˆظ„ ط£ظ‚ط¯ظ… ظ…ظ† ط®ط§ط±ط¬ ط¢ط®ط± 100 ظپطµظ„ ط¹ظ„ظ‰ MangaDex (ط¨ظ„ط§ طھط±ط¬ظ…ط© طھظ„ظ‚ط§ط¦ظٹط©)',
+    title: isArabicSource
+      ? 'جلب فصول أقدم من مصدر العاشق (العربية)'
+      : 'جلب فصول أقدم من خارج آخر 100 فصل على MangaDex (بلا ترجمة تلقائية)',
     onclick: () => loadMoreChapters(d, moreBtn),
-  }, icon('download'), 'ط¬ظ„ط¨ ظپطµظˆظ„ ط£ظ‚ط¯ظ…');
+  }, icon('download'), 'جلب فصول أقدم');
   const glossaryBtn = el('button', {
     class: 'btn btn-ghost btn-sm',
     type: 'button',
-    title: 'ظ‚ط§ظ…ظˆط³ ط§ظ„ط£ط³ظ…ط§ط، ظˆط§ظ„ظ…طµط·ظ„ط­ط§طھ ط§ظ„ط®ط§طµ ط¨ظ‡ط°ظ‡ ط§ظ„ظ…ط§ظ†ط؛ط§',
+    title: 'قاموس الأسماء والمصطلحات الخاص بهذه المانغا',
     onclick: () => openGlossary(d),
-  }, icon('glossary'), 'ظ‚ط§ظ…ظˆط³ ط§ظ„طھط±ط¬ظ…ط©');
+  }, icon('glossary'), 'قاموس الترجمة');
   const rerenderBtn = el('button', {
     class: 'btn btn-ghost btn-sm',
     type: 'button',
-    title: 'ط¥ط¹ط§ط¯ط© ط±ط³ظ… ط§ظ„طµظپط­ط§طھ ط§ظ„ظ…طھط±ط¬ظ…ط© ط¨ط§ظ„ط®ط· ظˆط¥ط¹ط¯ط§ط¯ط§طھ ط§ظ„ط·ط¨ط§ط¹ط© ط§ظ„ط­ط§ظ„ظٹط© ط¯ظˆظ† ط¥ط¹ط§ط¯ط© طھط±ط¬ظ…ط©',
+    title: 'إعادة رسم الصفحات المترجمة بالخط وإعدادات الطباعة الحالية دون إعادة ترجمة',
     onclick: () => rerenderManga(d, rerenderBtn),
-  }, icon('palette'), 'ط¥ط¹ط§ط¯ط© ط±ط³ظ… ط§ظ„ظ…طھط±ط¬ظ…');
+  }, icon('palette'), 'إعادة رسم المترجم');
 
   const hero = el('section', { class: 'detail-hero' },
     el('div', { class: 'detail-backdrop', style: d.cover_url ? { backgroundImage: `url("${d.cover_url}")` } : {} }),
@@ -909,21 +1370,21 @@ function buildDetailView(d) {
         chips.length ? el('div', { class: 'detail-chips' }, chips) : null,
         descNode,
         el('div', { class: 'detail-stats' },
-          el('span', { class: 'stat' }, el('b', {}, String(d.stats.total)), 'ظپطµظ„ظ‹ط§'),
-          el('span', { class: 'stat' }, el('b', {}, String(d.stats.translated)), 'ط¬ط§ظ‡ط² ظ„ظ„ظ‚ط±ط§ط،ط©'),
-          d.stats.new > 0 ? el('span', { class: 'stat' }, el('b', {}, String(d.stats.new)), 'ط¬ط¯ظٹط¯') : null,
-          d.stats.translating > 0 ? el('span', { class: 'stat' }, el('b', {}, String(d.stats.translating)), 'ظ‚ظٹط¯ ط§ظ„طھط±ط¬ظ…ط©') : null
+          el('span', { class: 'stat' }, el('b', {}, String(d.stats.total)), 'فصلًا'),
+          el('span', { class: 'stat' }, el('b', {}, String(d.stats.translated)), 'جاهز للقراءة'),
+          d.stats.new > 0 ? el('span', { class: 'stat' }, el('b', {}, String(d.stats.new)), 'جديد') : null,
+          d.stats.translating > 0 ? el('span', { class: 'stat' }, el('b', {}, String(d.stats.translating)), 'قيد الترجمة') : null
         ),
         el('div', { class: 'detail-actions' },
           syncBtn,
-          bulkBtn,
+          isArabicSource ? null : bulkBtn,
           moreBtn,
-          glossaryBtn,
-          rerenderBtn,
-          el('label', { class: 'switch', title: 'طھط±ط¬ظ…ط© ط§ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط© طھظ„ظ‚ط§ط¦ظٹظ‹ط§ ط¹ظ†ط¯ ظ†ط²ظˆظ„ظ‡ط§' }, autoSwitch, el('span', { class: 'switch-track' }), el('span', {}, 'طھط±ط¬ظ…ط© طھظ„ظ‚ط§ط¦ظٹط© ظ„ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط©')),
+          isArabicSource ? null : glossaryBtn,
+          isArabicSource ? null : rerenderBtn,
+          isArabicSource ? null : el('label', { class: 'switch', title: 'ترجمة الفصول الجديدة تلقائيًا عند نزولها' }, autoSwitch, el('span', { class: 'switch-track' }), el('span', {}, 'ترجمة تلقائية للفصول الجديدة')),
           delBtn
         ),
-        d.last_error ? el('div', { class: 'detail-errors' }, el('div', { class: 'error-box warn' }, icon('alert'), el('div', {}, `طھط¹ط°ظ‘ط± ط¢ط®ط± ظپط­طµ: ${d.last_error}`))) : null
+        d.last_error ? el('div', { class: 'detail-errors' }, el('div', { class: 'error-box warn' }, icon('alert'), el('div', {}, `تعذّر آخر فحص: ${d.last_error}`))) : null
       )
     )
   );
@@ -932,16 +1393,18 @@ function buildDetailView(d) {
   // ---- chapters ----
   const chapters = d.chapters || [];
   const head = el('div', { class: 'section-head' },
-    el('h2', { class: 'section-title' }, 'ط§ظ„ظپطµظˆظ„', el('span', { class: 'section-count' }, `${chapters.length} ظپطµظ„ظ‹ط§`)),
-    el('div', { class: 'section-actions' }, el('span', { class: 'chip chip-soft' }, icon('clock'), 'ظ†ظپط­طµ ط§ظ„ظ…طµط¯ط± طھظ„ظ‚ط§ط¦ظٹظ‹ط§ ظƒظ„ ط¨ط¶ط¹ ط¯ظ‚ط§ط¦ظ‚'))
+    el('h2', { class: 'section-title' }, 'الفصول', el('span', { class: 'section-count' }, `${chapters.length} فصلًا`)),
+    el('div', { class: 'section-actions' }, el('span', { class: 'chip chip-soft' }, icon('clock'), 'نفحص المصدر تلقائيًا كل بضع دقائق'))
   );
   view.append(head);
 
   if (!chapters.length) {
     view.append(el('div', { class: 'empty' },
-      el('div', { class: 'empty-art' }, 'â€¦'),
-      el('h3', {}, 'ظ„ط§ طھظˆط¬ط¯ ظپطµظˆظ„ ظ…طھط§ط­ط© ط¨ط¹ط¯'),
-      el('p', {}, 'ظ„ظ… ظ†ط¬ط¯ ظپطµظˆظ„ظ‹ط§ ظ…طھط±ط¬ظ…ط© ط¥ظ„ظ‰ ط§ظ„ط¹ط±ط¨ظٹط© ط£ظˆ ط§ظ„ط¥ظ†ط¬ظ„ظٹط²ظٹط© ظ„ظ‡ط°ط§ ط§ظ„ط¹ظ…ظ„ ط¹ظ„ظ‰ MangaDex. ط§ط¶ط؛ط· آ«ظ…ط²ط§ظ…ظ†ط© ط§ظ„ط¢ظ†آ» ظ„ط§ط­ظ‚ظ‹ط§ ظ„ظ„طھط­ظ‚ظ‚ ظ…ط¬ط¯ط¯ظ‹ط§.')
+      el('div', { class: 'empty-art' }, '…'),
+      el('h3', {}, 'لا توجد فصول متاحة بعد'),
+      el('p', {}, isArabicSource
+        ? 'لم نعثر على فصول منشورة لهذا العمل في مصدر العاشق حتى الآن. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.'
+        : 'لم نجد فصولًا مترجمة إلى العربية أو الإنجليزية لهذا العمل على MangaDex. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.')
     ));
     return view;
   }
@@ -951,7 +1414,9 @@ function buildDetailView(d) {
   view.append(list);
 
   view.append(el('p', { class: 'modal-note', style: { marginTop: '18px', textAlign: 'center' } },
-    'طھظڈط¬ظ„ط¨ ط§ظ„ظپطµظˆظ„ ظ…ظ† MangaDex ظˆطھظڈطھط±ط¬ظ… ط¢ظ„ظٹظ‹ط§ط› ط§ظ„طھط±ط¬ظ…ط© ط§ظ„ط¢ظ„ظٹط© ظ‚ط¯ طھط®ط·ط¦ ظپظٹ ط¨ط¹ط¶ ط§ظ„ط¬ظ…ظ„. ط§ط¶ط؛ط· ط¹ظ„ظ‰ ط£ظٹ ظپطµظ„ ظ„ظ‚ط±ط§ط،طھظ‡.'));
+    isArabicSource
+      ? 'الفصول من مصدر العاشق (3asq) بترجمة عربية جاهزة كما نشرها فريق الترجمة الأصلي. تُجلب الصفحات عند فتح الفصل أول مرة ثم تُحفظ للقراءة دون اتصال.'
+      : 'تُجلب الفصول من MangaDex وتُترجم آليًا؛ الترجمة الآلية قد تخطئ في بعض الجمل. اضغط على أي فصل لقراءته.'));
   return view;
 }
 
@@ -960,15 +1425,15 @@ function chapterStatusChip(ch) {
     const pct = ch.job ? ch.job.progress || 0 : 0;
     return el('div', { class: 'ch-progress' },
       ch.job && ch.job.status === 'running' ? el('div', { class: 'spinner', style: { width: '15px', height: '15px', borderWidth: '2px' } }) : icon('clock'),
-      el('span', {}, ch.job && ch.job.status === 'running' ? `ط¬ط§ط±ظچ ط§ظ„طھط±ط¬ظ…ط© ${pct}%` : 'ظپظٹ ط§ظ„ط§ظ†طھط¸ط§ط±â€¦'),
+      el('span', {}, ch.job && ch.job.status === 'running' ? `جارٍ الترجمة ${pct}%` : 'في الانتظار…'),
       progressBar(pct)
     );
   }
-  if (ch.status === 'paused') return el('span', { class: 'chip chip-soft' }, icon('pause'), 'ظ…ظˆظ‚ظˆظپ ظ…ط¤ظ‚طھظ‹ط§');
-  if (ch.status === 'ignored') return el('span', { class: 'chip chip-soft' }, 'طھظ… طھط¬ط§ظ‡ظ„ظ‡');
-  if (ch.status === 'failed') return el('span', { class: 'chip chip-failed' }, icon('alert'), 'ظپط´ظ„طھ ط§ظ„طھط±ط¬ظ…ط©');
-  if (ch.is_translated) return el('span', { class: 'chip chip-ready' }, icon('check'), ch.language === 'ar' ? 'ط¹ط±ط¨ظٹ ط¬ط§ظ‡ط²' : 'ظ…طھط±ط¬ظ… ظˆط¬ط§ظ‡ط²');
-  return el('span', { class: 'chip chip-soft' }, 'ط؛ظٹط± ظ…طھط±ط¬ظ…');
+  if (ch.status === 'paused') return el('span', { class: 'chip chip-soft' }, icon('pause'), 'موقوف مؤقتًا');
+  if (ch.status === 'ignored') return el('span', { class: 'chip chip-soft' }, 'تم تجاهله');
+  if (ch.status === 'failed') return el('span', { class: 'chip chip-failed' }, icon('alert'), 'فشلت الترجمة');
+  if (ch.is_translated) return el('span', { class: 'chip chip-ready' }, icon('check'), ch.language === 'ar' ? 'عربي جاهز' : 'مترجم وجاهز');
+  return el('span', { class: 'chip chip-soft' }, 'غير مترجم');
 }
 
 function buildChapterRow(ch, d) {
@@ -977,7 +1442,7 @@ function buildChapterRow(ch, d) {
     class: 'chapter-row' + (ch.read ? ' is-read' : ''),
     role: 'link',
     tabindex: '0',
-    'aria-label': `ط§ظ„ظپطµظ„ ${ch.number}`,
+    'aria-label': `الفصل ${ch.number}`,
     onclick: () => openReader(ch.id),
     onkeydown: (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
@@ -987,15 +1452,15 @@ function buildChapterRow(ch, d) {
     },
   });
 
-  const meta = [el('span', {}, `${ch.pages_count} طµظپط­ط©`), el('span', {}, langLabel(ch.language))];
+  const meta = [el('span', {}, ch.pages_count ? `${ch.pages_count} صفحة` : 'عدد الصفحات يُحسب عند الفتح'), el('span', {}, langLabel(ch.language))];
   if (ch.group_name) meta.push(el('span', {}, ch.group_name));
   if (ch.publish_at) meta.push(el('span', {}, fmtDate(ch.publish_at)));
-  if (ch.downloaded) meta.push(el('span', { style: { color: 'var(--teal)', fontWeight: 600 } }, 'ظ…ط­ظپظˆط¸ ط¯ظˆظ† ط§طھطµط§ظ„'));
-  if (ch.read) meta.push(el('span', { style: { color: 'var(--teal)', fontWeight: 600 } }, 'ظ…ظ‚ط±ظˆط،'));
+  if (ch.downloaded) meta.push(el('span', { style: { color: 'var(--teal)', fontWeight: 600 } }, 'محفوظ دون اتصال'));
+  if (ch.read) meta.push(el('span', { style: { color: 'var(--teal)', fontWeight: 600 } }, 'مقروء'));
 
   const titleRow = el('div', { class: 'ch-title' },
-    ch.is_new ? el('span', { class: 'ch-new-dot', title: 'ط¬ط¯ظٹط¯' }) : null,
-    ch.title ? `${ch.title}` : 'ط¨ط¯ظˆظ† ط¹ظ†ظˆط§ظ†'
+    ch.is_new ? el('span', { class: 'ch-new-dot', title: 'جديد' }) : null,
+    ch.title ? `${ch.title}` : 'بدون عنوان'
   );
 
   const main = el('div', { class: 'ch-main' },
@@ -1012,7 +1477,7 @@ function buildChapterRow(ch, d) {
       e.stopPropagation();
       openReader(ch.id);
     },
-  }, icon('book'), ch.read ? 'ط¥ط¹ط§ط¯ط© ط§ظ„ظ‚ط±ط§ط،ط©' : 'ط§ظ‚ط±ط£');
+  }, icon('book'), ch.read ? 'إعادة القراءة' : 'اقرأ');
   actions.append(readBtn);
 
   const stop = (e) => e.stopPropagation();
@@ -1020,54 +1485,54 @@ function buildChapterRow(ch, d) {
     actions.append(el('button', {
       class: 'btn btn-ghost btn-sm',
       type: 'button',
-      title: 'ط¥ظٹظ‚ط§ظپ ط§ظ„طھط±ط¬ظ…ط© ظ…ط¤ظ‚طھظ‹ط§',
-      'aria-label': 'ط¥ظٹظ‚ط§ظپ ظ…ط¤ظ‚طھ',
-      onclick: (e) => { stop(e); chapterAction(ch, 'pause', 'ط£ظڈظˆظ‚ظپطھ ط§ظ„طھط±ط¬ظ…ط© ظ…ط¤ظ‚طھظ‹ط§.'); },
+      title: 'إيقاف الترجمة مؤقتًا',
+      'aria-label': 'إيقاف مؤقت',
+      onclick: (e) => { stop(e); chapterAction(ch, 'pause', 'أُوقفت الترجمة مؤقتًا.'); },
     }, icon('pause')));
     actions.append(el('button', {
       class: 'btn btn-danger-ghost btn-sm',
       type: 'button',
-      title: 'ط¥ظ„ط؛ط§ط، ط§ظ„طھط±ط¬ظ…ط©',
-      'aria-label': 'ط¥ظ„ط؛ط§ط، ط§ظ„طھط±ط¬ظ…ط©',
-      onclick: (e) => { stop(e); chapterAction(ch, 'cancel', 'ط£ظڈظ„ط؛ظٹطھ ط§ظ„طھط±ط¬ظ…ط©.'); },
+      title: 'إلغاء الترجمة',
+      'aria-label': 'إلغاء الترجمة',
+      onclick: (e) => { stop(e); chapterAction(ch, 'cancel', 'أُلغيت الترجمة.'); },
     }, icon('stop')));
   } else if (ch.status === 'paused') {
     actions.append(el('button', {
       class: 'btn btn-primary btn-sm',
       type: 'button',
-      title: 'ط§ط³طھط¦ظ†ط§ظپ ط§ظ„طھط±ط¬ظ…ط©',
-      onclick: (e) => { stop(e); chapterAction(ch, 'resume', 'ط§ط³طھظڈط¦ظ†ظپطھ ط§ظ„طھط±ط¬ظ…ط©.'); },
-    }, icon('play'), 'ط§ط³طھط¦ظ†ط§ظپ'));
+      title: 'استئناف الترجمة',
+      onclick: (e) => { stop(e); chapterAction(ch, 'resume', 'استُئنفت الترجمة.'); },
+    }, icon('play'), 'استئناف'));
     actions.append(el('button', {
       class: 'btn btn-danger-ghost btn-sm',
       type: 'button',
-      title: 'ط¥ظ„ط؛ط§ط، ط§ظ„طھط±ط¬ظ…ط©',
-      'aria-label': 'ط¥ظ„ط؛ط§ط، ط§ظ„طھط±ط¬ظ…ط©',
-      onclick: (e) => { stop(e); chapterAction(ch, 'cancel', 'ط£ظڈظ„ط؛ظٹطھ ط§ظ„طھط±ط¬ظ…ط©.'); },
+      title: 'إلغاء الترجمة',
+      'aria-label': 'إلغاء الترجمة',
+      onclick: (e) => { stop(e); chapterAction(ch, 'cancel', 'أُلغيت الترجمة.'); },
     }, icon('stop')));
   } else if (!ch.is_translated) {
     const retry = ch.status === 'failed';
     actions.append(el('button', {
       class: 'btn btn-primary btn-sm',
       type: 'button',
-      title: retry ? 'ط¥ط¹ط§ط¯ط© ظ…ط­ط§ظˆظ„ط© طھط±ط¬ظ…ط© ط§ظ„طµظپط­ط§طھ ط§ظ„ظ†ط§ظ‚طµط©' : 'طھط±ط¬ظ…ط© ظ‡ط°ط§ ط§ظ„ظپطµظ„ ط¥ظ„ظ‰ ط§ظ„ط¹ط±ط¨ظٹط©',
+      title: retry ? 'إعادة محاولة ترجمة الصفحات الناقصة' : 'ترجمة هذا الفصل إلى العربية',
       onclick: (e) => {
         e.stopPropagation();
         translateChapter(ch.id);
       },
-    }, icon(retry ? 'sync' : 'translate'), retry ? 'ط¥ط¹ط§ط¯ط© ط§ظ„ظ…ط­ط§ظˆظ„ط©' : 'طھط±ط¬ظ…ط©'));
+    }, icon(retry ? 'sync' : 'translate'), retry ? 'إعادة المحاولة' : 'ترجمة'));
     if (retry) {
       actions.append(el('button', {
         class: 'btn btn-ghost btn-sm',
         type: 'button',
-        title: 'طھط¬ط§ظ‡ظ„ ظ‡ط°ط§ ط§ظ„ظپطµظ„ ظˆط¥ط®ظپط§ط، ط§ظ„ط®ط·ط£',
-        onclick: (e) => { stop(e); chapterAction(ch, 'ignore', 'طھظ… طھط¬ط§ظ‡ظ„ ط§ظ„ظپطµظ„.'); },
-      }, 'طھط¬ط§ظ‡ظ„'));
+        title: 'تجاهل هذا الفصل وإخفاء الخطأ',
+        onclick: (e) => { stop(e); chapterAction(ch, 'ignore', 'تم تجاهل الفصل.'); },
+      }, 'تجاهل'));
     }
   }
 
   row.append(
-    el('div', { class: 'ch-num' }, el('small', {}, 'ظپطµظ„'), el('strong', {}, ch.number || 'طں')),
+    el('div', { class: 'ch-num' }, el('small', {}, 'فصل'), el('strong', {}, ch.number || '؟')),
     main,
     el('div', { class: 'ch-status' }, chapterStatusChip(ch)),
     actions
@@ -1091,15 +1556,15 @@ async function syncNow(btn) {
   if (!state.detail) return;
   const original = Array.from(btn.childNodes);
   btn.disabled = true;
-  btn.replaceChildren(icon('sync', 'spin'), 'ط¬ط§ط±ظچ ط§ظ„ظپط­طµâ€¦');
+  btn.replaceChildren(icon('sync', 'spin'), 'جارٍ الفحص…');
   try {
     const res = await api('/library/' + encodeURIComponent(state.detail.id) + '/sync', { method: 'POST' });
     state.detail = res;
     const sr = res.sync_result || {};
     if (sr.added > 0) {
-      toast(sr.queued > 0 ? `ظˆظڈط¬ط¯ ${sr.added} ظپطµظ„ظ‹ط§ ط¬ط¯ظٹط¯ظ‹ط§طŒ ظˆط¬ط§ط±ظچ طھط±ط¬ظ…ط© ${sr.queued} ظ…ظ†ظ‡ط§ طھظ„ظ‚ط§ط¦ظٹظ‹ط§.` : `ظˆظڈط¬ط¯ ${sr.added} ظپطµظ„ظ‹ط§ ط¬ط¯ظٹط¯ظ‹ط§ ظˆط£ظڈط¶ظٹظپ ط¥ظ„ظ‰ ط§ظ„ظ…ظƒطھط¨ط©.`, 'success');
+      toast(sr.queued > 0 ? `وُجد ${sr.added} فصلًا جديدًا، وجارٍ ترجمة ${sr.queued} منها تلقائيًا.` : `وُجد ${sr.added} فصلًا جديدًا وأُضيف إلى المكتبة.`, 'success');
     } else {
-      toast('ظ„ط§ طھظˆط¬ط¯ ظپطµظˆظ„ ط¬ط¯ظٹط¯ط© ط­طھظ‰ ط§ظ„ط¢ظ†.', 'info');
+      toast('لا توجد فصول جديدة حتى الآن.', 'info');
     }
     drawDetail();
   } catch (e) {
@@ -1113,7 +1578,7 @@ async function syncNow(btn) {
 async function translateChapter(chapterId) {
   try {
     await api(`/chapters/${chapterId}/translate`, { method: 'POST' });
-    toast('ط£ظڈط¶ظٹظپ ط§ظ„ظپطµظ„ ط¥ظ„ظ‰ ظ‚ط§ط¦ظ…ط© ط§ظ„طھط±ط¬ظ…ط© â€” ط³ظ†ظڈط¹ظ„ظ…ظƒ ط­ظٹظ† ظٹظƒطھظ…ظ„.', 'info');
+    toast('أُضيف الفصل إلى قائمة الترجمة — سنُعلمك حين يكتمل.', 'info');
     refreshDetailQuiet();
   } catch (e) {
     toast(e.message, 'error');
@@ -1137,8 +1602,8 @@ async function bulkTranslate(d) {
       method: 'POST',
       body: { limit: 100, include_failed: false },
     });
-    if (res.queued > 0) toast(`ط£ظڈط¶ظٹظپ ${res.queued} ظپطµظ„ظ‹ط§ ط¥ظ„ظ‰ ظ‚ط§ط¦ظ…ط© ط§ظ„طھط±ط¬ظ…ط© ط¨ط£ظˆظ„ظˆظٹط© ط®ظ„ظپظٹط©.`, 'success');
-    else toast('ظ„ط§ طھظˆط¬ط¯ ظپطµظˆظ„ ط¬ط¯ظٹط¯ط© ظ‚ط§ط¨ظ„ط© ظ„ظ„ط¥ط¶ط§ظپط© ظ„ظ„طھط±ط¬ظ…ط©.', 'info');
+    if (res.queued > 0) toast(`أُضيف ${res.queued} فصلًا إلى قائمة الترجمة بأولوية خلفية.`, 'success');
+    else toast('لا توجد فصول جديدة قابلة للإضافة للترجمة.', 'info');
     refreshDetailQuiet();
   } catch (e) {
     toast(e.message, 'error');
@@ -1148,13 +1613,13 @@ async function bulkTranslate(d) {
 async function loadMoreChapters(d, btn) {
   const original = Array.from(btn.childNodes);
   btn.disabled = true;
-  btn.replaceChildren(icon('sync', 'spin'), 'ط¬ط§ط±ظچ ط¬ظ„ط¨ ط§ظ„ظپطµظˆظ„ ط§ظ„ط£ظ‚ط¯ظ…â€¦');
+  btn.replaceChildren(icon('sync', 'spin'), 'جارٍ جلب الفصول الأقدم…');
   try {
     const res = await api('/library/' + encodeURIComponent(d.id) + '/more', { method: 'POST', body: { count: 50 } });
     state.detail = res;
     const sr = res.sync_result || {};
-    if (sr.added > 0) toast(`ط£ظڈط¶ظٹظپ ${sr.added} ظپطµظ„ظ‹ط§ ط£ظ‚ط¯ظ… ط¥ظ„ظ‰ ط§ظ„ظ…ظƒطھط¨ط© (ط¯ظˆظ† طھط±ط¬ظ…ط© طھظ„ظ‚ط§ط¦ظٹط©).`, 'success');
-    else toast('ظ„ط§ طھظˆط¬ط¯ ظپطµظˆظ„ ط£ظ‚ط¯ظ… ط¥ط¶ط§ظپظٹط© ط¹ظ„ظ‰ MangaDex.', 'info');
+    if (sr.added > 0) toast(`أُضيف ${sr.added} فصلًا أقدم إلى المكتبة (دون ترجمة تلقائية).`, 'success');
+    else toast('لا توجد فصول أقدم إضافية على MangaDex.', 'info');
     drawDetail();
   } catch (e) {
     toast(e.message, 'error');
@@ -1166,10 +1631,10 @@ async function loadMoreChapters(d, btn) {
 async function rerenderManga(d, btn) {
   const original = Array.from(btn.childNodes);
   btn.disabled = true;
-  btn.replaceChildren(icon('sync', 'spin'), 'ط¬ط§ط±ظچ ط¥ط¹ط§ط¯ط© ط§ظ„ط±ط³ظ…â€¦');
+  btn.replaceChildren(icon('sync', 'spin'), 'جارٍ إعادة الرسم…');
   try {
     const res = await api('/library/' + encodeURIComponent(d.id) + '/rerender', { method: 'POST' });
-    toast(`ط£ظڈط¹ظٹط¯ ط±ط³ظ… ${res.rerendered || 0} طµظپط­ط© ط¨ط§ظ„ط¥ط¹ط¯ط§ط¯ط§طھ ط§ظ„ط­ط§ظ„ظٹط©.` + (res.skipped ? ` (طھظڈط®ط·ظ‘ظٹ ${res.skipped})` : ''), 'success');
+    toast(`أُعيد رسم ${res.rerendered || 0} صفحة بالإعدادات الحالية.` + (res.skipped ? ` (تُخطّي ${res.skipped})` : ''), 'success');
   } catch (e) {
     toast(e.message, 'error');
   }
@@ -1190,21 +1655,21 @@ async function openGlossary(d) {
   const addRow = (entry = {}) => {
     const custom = (entry.origin || 'custom') === 'custom';
     const sourceInput = el('input', {
-      type: 'text', class: 'gloss-input', placeholder: 'ط§ظ„ظ…طµط·ظ„ط­ ط¨ط§ظ„ط¥ظ†ط¬ظ„ظٹط²ظٹط©', value: entry.source || '',
-      'aria-label': 'ط§ظ„ظ…طµط·ظ„ط­ ط§ظ„ط£طµظ„ظٹ', readonly: !custom ? 'readonly' : null, dir: 'ltr',
+      type: 'text', class: 'gloss-input', placeholder: 'المصطلح بالإنجليزية', value: entry.source || '',
+      'aria-label': 'المصطلح الأصلي', readonly: !custom ? 'readonly' : null, dir: 'ltr',
     });
     const targetInput = el('input', {
-      type: 'text', class: 'gloss-input', placeholder: 'ط§ظ„طھط±ط¬ظ…ط© ط§ظ„ط¹ط±ط¨ظٹط© ط§ظ„ظ…ط¹طھظ…ط¯ط©', value: entry.target || '',
-      'aria-label': 'ط§ظ„طھط±ط¬ظ…ط© ط§ظ„ظ…ط¹طھظ…ط¯ط©',
+      type: 'text', class: 'gloss-input', placeholder: 'الترجمة العربية المعتمدة', value: entry.target || '',
+      'aria-label': 'الترجمة المعتمدة',
     });
     const badge = el('span', { class: 'gloss-badge' + (custom ? ' custom' : '') },
-      custom ? (entry.overrides_builtin ? 'طھط¹ط¯ظٹظ„ ظ…ط¯ظ…ط¬' : 'ظ…ط®طµطµ') : 'ظ…ط¯ظ…ط¬');
+      custom ? (entry.overrides_builtin ? 'تعديل مدمج' : 'مخصص') : 'مدمج');
     const row = el('div', { class: 'gloss-row', dataset: { custom: custom ? '1' : '0' } },
       badge, sourceInput, targetInput,
       custom ? el('button', {
-        type: 'button', class: 'btn btn-danger-ghost btn-sm', title: 'ط­ط°ظپ ط§ظ„ظ…طµط·ظ„ط­', 'aria-label': 'ط­ط°ظپ ط§ظ„ظ…طµط·ظ„ط­',
+        type: 'button', class: 'btn btn-danger-ghost btn-sm', title: 'حذف المصطلح', 'aria-label': 'حذف المصطلح',
         onclick: () => row.remove(),
-      }, icon('trash')) : el('span', { class: 'gloss-reset-hint', title: 'ط¹ط¯ظ‘ظ„ ط§ظ„طھط±ط¬ظ…ط© ظ„طھطµط¨ط­ ظ‚ط§ط¹ط¯ط© ط®ط§طµط© ط¨ظ‡ط°ظ‡ ط§ظ„ظ…ط§ظ†ط؛ط§طŒ ط£ظˆ ط£ط¹ط¯ظ‡ط§ ظƒظ…ط§ ظƒط§ظ†طھ ظ„طھظڈظ„ط؛ظ‰ ط§ظ„طھط¹ط¯ظٹظ„ط§طھ.' }, 'ط§ظپطھط±ط§ط¶ظٹ')
+      }, icon('trash')) : el('span', { class: 'gloss-reset-hint', title: 'عدّل الترجمة لتصبح قاعدة خاصة بهذه المانغا، أو أعدها كما كانت لتُلغى التعديلات.' }, 'افتراضي')
     );
     rows.append(row);
   };
@@ -1213,7 +1678,7 @@ async function openGlossary(d) {
   entries.filter((e) => e.origin === 'builtin').forEach((e) => addRow(e));
 
   const searchInput = el('input', {
-    type: 'search', class: 'gloss-search', placeholder: 'طµظپظگظ‘ ط§ظ„ظ…طµط·ظ„ط­ط§طھâ€¦', 'aria-label': 'طھطµظپظٹط© ط§ظ„ظ…طµط·ظ„ط­ط§طھ',
+    type: 'search', class: 'gloss-search', placeholder: 'صفِّ المصطلحات…', 'aria-label': 'تصفية المصطلحات',
     oninput: (e) => {
       const q = e.target.value.trim().toLowerCase();
       rows.querySelectorAll('.gloss-row').forEach((r) => {
@@ -1221,8 +1686,8 @@ async function openGlossary(d) {
       });
     },
   });
-  const addBtn = el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => { addRow({ origin: 'custom' }); rows.lastElementChild?.querySelector('input')?.focus(); } }, icon('plus'), 'ط¥ط¶ط§ظپط© ظ…طµط·ظ„ط­');
-  const saveBtn = el('button', { type: 'button', class: 'btn btn-primary' }, icon('check'), 'ط­ظپط¸ ط§ظ„ظ‚ط§ظ…ظˆط³');
+  const addBtn = el('button', { type: 'button', class: 'btn btn-ghost btn-sm', onclick: () => { addRow({ origin: 'custom' }); rows.lastElementChild?.querySelector('input')?.focus(); } }, icon('plus'), 'إضافة مصطلح');
+  const saveBtn = el('button', { type: 'button', class: 'btn btn-primary' }, icon('check'), 'حفظ القاموس');
   saveBtn.addEventListener('click', async () => {
     const payload = [];
     const seen = new Set();
@@ -1237,44 +1702,44 @@ async function openGlossary(d) {
       payload.push({ source, target });
     });
     saveBtn.disabled = true;
-    saveBtn.replaceChildren(icon('sync', 'spin'), 'ط¬ط§ط±ظچ ط§ظ„ط­ظپط¸â€¦');
+    saveBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ الحفظ…');
     try {
       const res = await api('/library/' + encodeURIComponent(d.id) + '/glossary', { method: 'PUT', body: { entries: payload } });
-      toast(`ط­ظڈظپط¸ ط§ظ„ظ‚ط§ظ…ظˆط³ (${res.entries.length} ظ…طµط·ظ„ط­ظ‹ط§). ظٹظڈط·ط¨ظ‘ظ‚ ط¹ظ„ظ‰ ط§ظ„طھط±ط¬ظ…ط§طھ ط§ظ„ط¬ط¯ظٹط¯ط© ظˆط¹ظ†ط¯ ط¥ط¹ط§ط¯ط© ط±ط³ظ… ط§ظ„طµظپط­ط§طھ.`, 'success');
+      toast(`حُفظ القاموس (${res.entries.length} مصطلحًا). يُطبّق على الترجمات الجديدة وعند إعادة رسم الصفحات.`, 'success');
       closeModal();
     } catch (e) {
       toast(e.message, 'error');
       saveBtn.disabled = false;
-      saveBtn.replaceChildren(icon('check'), 'ط­ظپط¸ ط§ظ„ظ‚ط§ظ…ظˆط³');
+      saveBtn.replaceChildren(icon('check'), 'حفظ القاموس');
     }
   });
   const modal = el('div', { class: 'modal modal-wide', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'glossary-title' },
-    modalHeader('ظ‚ط§ظ…ظˆط³ ط§ظ„ط£ط³ظ…ط§ط، ظˆط§ظ„ظ…طµط·ظ„ط­ط§طھ', `آ«${displayTitle(d)}آ» â€” ط§ظ„ط£ط³ظ…ط§ط، ط§ظ„طھظٹ طھط³طھط¨ط¯ظ„ طھط±ط¬ظ…ط© ظ…ط­ط±ظƒ ط§ظ„طھط±ط¬ظ…ط© ط§ظ„ط­ط±ظپظٹط© ط¨ظ†ط³ط®ط© ط¹ط±ط¨ظٹط© ظ…ظˆط­ظ‘ط¯ط©.`),
+    modalHeader('قاموس الأسماء والمصطلحات', `«${displayTitle(d)}» — الأسماء التي تستبدل ترجمة محرك الترجمة الحرفية بنسخة عربية موحّدة.`),
     el('div', { class: 'gloss-toolbar' }, searchInput, addBtn),
     rows,
     el('div', { class: 'modal-foot' },
-      el('span', { class: 'modal-note' }, 'ط§ظ„طھط¹ط¯ظٹظ„ط§طھ طھظڈط·ط¨ظژظ‘ظ‚ ط¹ظ„ظ‰ ط§ظ„طھط±ط¬ظ…ط§طھ ط§ظ„ط¬ط¯ظٹط¯ط©طŒ ظˆظ„ط¥ط¹ط§ط¯ط© طھط·ط¨ظٹظ‚ظ‡ط§ ط¹ظ„ظ‰ ط§ظ„طµظپط­ط§طھ ط§ظ„ظ…طھط±ط¬ظ…ط© ط§ط³طھط®ط¯ظ… آ«ط¥ط¹ط§ط¯ط© ط±ط³ظ… ط§ظ„ظ…طھط±ط¬ظ…آ».'),
+      el('span', { class: 'modal-note' }, 'التعديلات تُطبَّق على الترجمات الجديدة، ولإعادة تطبيقها على الصفحات المترجمة استخدم «إعادة رسم المترجم».'),
       saveBtn)
   );
   modal.querySelector('.modal-head').replaceWith(
     el('div', { class: 'modal-head' },
       el('div', {},
-        el('h2', { class: 'modal-title', id: 'glossary-title' }, 'ظ‚ط§ظ…ظˆط³ ط§ظ„ط£ط³ظ…ط§ط، ظˆط§ظ„ظ…طµط·ظ„ط­ط§طھ'),
-        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, `آ«${displayTitle(d)}آ» â€” ط§ظ„ط£ط³ظ…ط§ط، ط§ظ„طھظٹ طھط³طھط¨ط¯ظ„ طھط±ط¬ظ…ط© ظ…ط­ط±ظƒ ط§ظ„طھط±ط¬ظ…ط© ط§ظ„ط­ط±ظپظٹط© ط¨ظ†ط³ط®ط© ط¹ط±ط¨ظٹط© ظ…ظˆط­ظ‘ط¯ط©.`)
+        el('h2', { class: 'modal-title', id: 'glossary-title' }, 'قاموس الأسماء والمصطلحات'),
+        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, `«${displayTitle(d)}» — الأسماء التي تستبدل ترجمة محرك الترجمة الحرفية بنسخة عربية موحّدة.`)
       ),
-      el('button', { class: 'modal-close', type: 'button', 'aria-label': 'ط¥ط؛ظ„ط§ظ‚', onclick: closeModal }, icon('x'))
+      el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
     )
   );
   mountModal(modal);
 }
 
 async function removeFromDetail(d) {
-  const ok = window.confirm(`ط¥ط²ط§ظ„ط© آ«${displayTitle(d)}آ» ظ…ظ† ط§ظ„ظ…ظƒطھط¨ط©طں\nط³طھظڈط­ط°ظپ ط§ظ„ظپطµظˆظ„ ط§ظ„ظ…ط­ظ…ظ‘ظ„ط© ظˆط§ظ„طھط±ط¬ظ…ط§طھ ط§ظ„ظ…ط®ط²ظ†ط© ظ„ظ‡ط§.`);
+  const ok = window.confirm(`إزالة «${displayTitle(d)}» من المكتبة؟\nستُحذف الفصول المحمّلة والترجمات المخزنة لها.`);
   if (!ok) return;
   try {
     await api('/library/' + encodeURIComponent(d.id), { method: 'DELETE' });
     state.library.items = null;
-    toast('ط£ظڈط²ظٹظ„طھ ظ…ظ† ط§ظ„ظ…ظƒطھط¨ط©.', 'success');
+    toast('أُزيلت من المكتبة.', 'success');
     location.hash = '#/';
   } catch (e) {
     toast(e.message, 'error');
@@ -1297,33 +1762,65 @@ function openReader(chapterId) {
 
 async function renderReaderView() {
   const chapterId = state.route.chapterId;
-  document.title = 'ط­ظگط¨ظ’ط± â€” ط§ظ„ظ‚ط§ط±ط¦';
+  document.title = 'حِبْر — القارئ';
   const root = el('div', { class: 'reader-root reader' });
   document.body.append(root);
   document.body.style.overflow = 'hidden';
-  root.append(el('div', { class: 'loading-block', style: { margin: 'auto', color: 'rgba(244,237,224,.75)' } }, el('div', { class: 'spinner light' }), 'ط¬ط§ط±ظچ ظپطھط­ ط§ظ„ظپطµظ„â€¦'));
+  root.append(el('div', { class: 'loading-block', style: { margin: 'auto', color: 'rgba(244,237,224,.75)' } }, el('div', { class: 'spinner light' }), 'جارٍ فتح الفصل…'));
 
   let ch;
+  let offlineOnly = false;
   try {
     ch = await api('/chapters/' + chapterId);
   } catch (e) {
-    if (state.route.name !== 'read' || state.route.chapterId !== chapterId) { root.remove(); return; }
-    root.replaceChildren(el('div', { class: 'loading-block', style: { margin: 'auto' } },
-      el('div', { class: 'error-box' }, icon('alert'), el('div', {}, `طھط¹ط°ظ‘ط± ظپطھط­ ط§ظ„ظپطµظ„: ${e.message}`)),
-      el('a', { class: 'btn btn-dark', href: '#/' }, icon('arrow-right'), 'ط§ظ„ط¹ظˆط¯ط© ط¥ظ„ظ‰ ط§ظ„ظ…ظƒطھط¨ط©')));
-    return;
+    // Server unreachable (or PIN not entered yet): try the on-device copy.
+    let snapshot = null;
+    try {
+      snapshot = await offlineDb.getChapter(chapterId);
+    } catch {
+      snapshot = null;
+    }
+    if (snapshot && snapshot.chapter) {
+      ch = { ...snapshot.chapter };
+      offlineOnly = true;
+    } else {
+      if (state.route.name !== 'read' || state.route.chapterId !== chapterId) { root.remove(); return; }
+      root.replaceChildren(el('div', { class: 'loading-block', style: { margin: 'auto' } },
+        el('div', { class: 'error-box' }, icon('alert'), el('div', {}, `تعذّر فتح الفصل: ${e.message}`)),
+        el('a', { class: 'btn btn-dark', href: '#/' }, icon('arrow-right'), 'العودة إلى المكتبة')));
+      return;
+    }
   }
   if (state.route.name !== 'read' || state.route.chapterId !== chapterId) { root.remove(); return; }
+
+  // Saved pages on this device load instantly and keep working without internet.
+  let offline = null;
+  try {
+    offline = await loadOfflineUrls(chapterId);
+  } catch {
+    offline = null;
+  }
+  if (state.route.name !== 'read' || state.route.chapterId !== chapterId) {
+    if (offline && offline.urls) offline.urls.forEach((u) => { try { URL.revokeObjectURL(u); } catch { /* */ } });
+    root.remove();
+    return;
+  }
+  if (offline && offline.meta) {
+    if (!Number(ch.pages_count) && offline.meta.pages_count) ch.pages_count = offline.meta.pages_count;
+    if (!ch.manga && offline.meta.chapter && offline.meta.chapter.manga) ch.manga = offline.meta.chapter.manga;
+  }
 
   const pages = Number(ch.pages_count) || 0;
   if (pages <= 0) {
     root.replaceChildren(el('div', { class: 'loading-block', style: { margin: 'auto' } },
-      el('div', { class: 'error-box warn' }, icon('alert'), el('div', {}, 'ظ„ظ… طھظڈط¹ط±ظپ طµظپط­ط§طھ ظ‡ط°ط§ ط§ظ„ظپطµظ„. ط¬ط±ظ‘ط¨ ظ…ط²ط§ظ…ظ†ط© ط§ظ„ظ…ط§ظ†ط؛ط§ ظ…ظ† طµظپط­طھظ‡ط§ ط«ظ… ط£ط¹ط¯ ط§ظ„ظ…ط­ط§ظˆظ„ط©.')),
-      el('a', { class: 'btn btn-dark', href: ch.manga ? `#/manga/${encodeURIComponent(ch.manga.id)}` : '#/' }, icon('arrow-right'), 'ط§ظ„ط¹ظˆط¯ط©')));
+      el('div', { class: 'error-box warn' }, icon('alert'), el('div', {}, 'لم تُعرف صفحات هذا الفصل. جرّب مزامنة المانغا من صفحتها ثم أعد المحاولة.')),
+      el('a', { class: 'btn btn-dark', href: ch.manga ? `#/manga/${encodeURIComponent(ch.manga.id)}` : '#/' }, icon('arrow-right'), 'العودة')));
     return;
   }
 
+  if (offline) ch.offlineLocal = true;
   const reader = {
+    offlineOnly,
     ch,
     root,
     pages,
@@ -1346,46 +1843,52 @@ async function renderReaderView() {
   };
   reader.index = (!ch.read && ch.last_page > 0 && ch.last_page < pages) ? Math.floor(ch.last_page) : 0;
   state.reader = reader;
+  attachReaderOffline(reader, offline);
   openReaderDom(reader);
+  if (offlineOnly) {
+    toast('أنت غير متصل بالخادم — تُعرض النسخة المحفوظة على جهازك.', 'info');
+  }
 }
 
 function pageUrl(reader, index, bust = '') {
   const ch = reader.ch;
   const showingOriginal = !ch.is_translated || (reader.showOriginal && ch.language !== 'ar');
   const version = showingOriginal ? 'orig' : 'ar';
+  const local = reader.offline && reader.offline.versions && reader.offline.versions[version];
+  if (local && local[index]) return local[index];
   const params = new URLSearchParams({ v: version });
   if (showingOriginal && ch.is_translated) params.set('src', 'orig');
   if (bust) params.set('r', bust);
-  return `${API}/chapters/${ch.id}/pages/${index}?${params.toString()}`;
+  return withPin(`${API}/chapters/${ch.id}/pages/${index}?${params.toString()}`);
 }
 
 function openReaderDom(reader) {
   const { ch, root, pages } = reader;
   const manga = ch.manga || { id: '', title: '' };
-  document.title = `ط§ظ„ظپطµظ„ ${ch.number} â€” ${displayTitle(manga)} â€” ط­ظگط¨ظ’ط±`;
+  document.title = `الفصل ${ch.number} — ${displayTitle(manga)} — حِبْر`;
 
   // ---- top bar ----
   const translateBtn = el('button', {
     class: 'reader-btn cta wide',
     type: 'button',
-    title: 'طھط±ط¬ظ…ط© ظ‡ط°ط§ ط§ظ„ظپطµظ„ ط¥ظ„ظ‰ ط§ظ„ط¹ط±ط¨ظٹط©',
+    title: 'ترجمة هذا الفصل إلى العربية',
     onclick: () => requestReaderTranslation(reader),
-  }, icon('translate'), el('span', {}, ch.status === 'failed' ? 'ط¥ط¹ط§ط¯ط© ط§ظ„طھط±ط¬ظ…ط©' : 'طھط±ط¬ظ…ط© ط§ظ„ظپطµظ„'));
+  }, icon('translate'), el('span', {}, ch.status === 'failed' ? 'إعادة الترجمة' : 'ترجمة الفصل'));
 
-  const modePagesBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'ظˆط¶ط¹ ط§ظ„طµظپط­ط§طھ', onclick: () => setReaderMode(reader, 'paged') }, icon('pages'), el('span', {}, 'طµظپط­ط§طھ'));
-  const modeScrollBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'ظˆط¶ط¹ ط§ظ„طھظ…ط±ظٹط± ط§ظ„ظ…ط³طھظ…ط±', onclick: () => setReaderMode(reader, 'webtoon') }, icon('scroll'), el('span', {}, 'طھظ…ط±ظٹط±'));
-  const zoomBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'ظ…ظ„ط، ط§ظ„ط¹ط±ط¶', onclick: () => toggleReaderZoom(reader) }, icon('zoom'), el('span', {}, 'ط¹ط±ط¶ ظƒط§ظ…ظ„'));
-  const origBtn = el('button', { class: 'reader-btn wide hidden', type: 'button', title: 'ط¹ط±ط¶ ط§ظ„طµظپط­ط§طھ ط§ظ„ط£طµظ„ظٹط© ط¯ظˆظ† طھط±ط¬ظ…ط©', onclick: () => toggleReaderSource(reader) }, icon('translate'), el('span', {}, 'ط§ظ„ط£طµظ„'));
-  const spreadBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'ط¹ط±ط¶ طµظپط­طھظٹظ† ظ…طھط¬ط§ظˆط±طھظٹظ† (ظˆط¶ط¹ ط§ظ„طµظپط­ط§طھ)', onclick: () => toggleReaderSpread(reader) }, icon('spread'), el('span', {}, 'ظ…ط²ط¯ظˆط¬'));
-  const dirBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'ط§طھط¬ط§ظ‡ طھظ‚ظ„ظٹط¨ ط§ظ„طµظپط­ط§طھ', onclick: () => toggleReaderDir(reader) }, icon('arrow-lr'), el('span', {}, 'ظٹظ…ظٹظ† â†گ ظٹط³ط§ط±'));
-  const downloadBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'ط­ظپط¸ طµظپط­ط§طھ ط§ظ„ظپطµظ„ ط¹ظ„ظ‰ ط§ظ„ط¬ظ‡ط§ط² ظ„ظ„ظ‚ط±ط§ط،ط© ط¯ظˆظ† ط§طھطµط§ظ„', onclick: () => downloadChapterOffline(reader) }, icon('download'), el('span', {}, 'ط­ظپط¸'));
-  const editorBtn = el('button', { class: 'reader-btn wide hidden', type: 'button', title: 'طھط¹ط¯ظٹظ„ ظ†طµظˆطµ ط§ظ„ظپظ‚ط§ط¹ط§طھ ظپظٹ ظ‡ط°ظ‡ ط§ظ„طµظپط­ط© ظˆط¥ط¹ط§ط¯ط© ط±ط³ظ…ظ‡ط§', onclick: () => openBubbleEditor(reader) }, icon('edit'), el('span', {}, 'طھط¹ط¯ظٹظ„ ط§ظ„ظ†طµ'));
+  const modePagesBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'وضع الصفحات', onclick: () => setReaderMode(reader, 'paged') }, icon('pages'), el('span', {}, 'صفحات'));
+  const modeScrollBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'وضع التمرير المستمر', onclick: () => setReaderMode(reader, 'webtoon') }, icon('scroll'), el('span', {}, 'تمرير'));
+  const zoomBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'ملء العرض', onclick: () => toggleReaderZoom(reader) }, icon('zoom'), el('span', {}, 'عرض كامل'));
+  const origBtn = el('button', { class: 'reader-btn wide hidden', type: 'button', title: 'عرض الصفحات الأصلية دون ترجمة', onclick: () => toggleReaderSource(reader) }, icon('translate'), el('span', {}, 'الأصل'));
+  const spreadBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'عرض صفحتين متجاورتين (وضع الصفحات)', onclick: () => toggleReaderSpread(reader) }, icon('spread'), el('span', {}, 'مزدوج'));
+  const dirBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'اتجاه تقليب الصفحات', onclick: () => toggleReaderDir(reader) }, icon('arrow-lr'), el('span', {}, 'يمين ← يسار'));
+  const downloadBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'حفظ صفحات الفصل على الجهاز للقراءة دون اتصال', onclick: () => downloadChapterOffline(reader) }, icon('download'), el('span', {}, 'حفظ'));
+  const editorBtn = el('button', { class: 'reader-btn wide hidden', type: 'button', title: 'تعديل نصوص الفقاعات في هذه الصفحة وإعادة رسمها', onclick: () => openBubbleEditor(reader) }, icon('edit'), el('span', {}, 'تعديل النص'));
 
   const top = el('div', { class: 'reader-top' },
-    el('a', { class: 'reader-btn', href: manga.id ? `#/manga/${encodeURIComponent(manga.id)}` : '#/', 'aria-label': 'ط§ظ„ط¹ظˆط¯ط© ط¥ظ„ظ‰ طµظپط­ط© ط§ظ„ظ…ط§ظ†ط؛ط§', title: 'ط§ظ„ط¹ظˆط¯ط©' }, icon('arrow-right')),
+    el('a', { class: 'reader-btn', href: manga.id ? `#/manga/${encodeURIComponent(manga.id)}` : '#/', 'aria-label': 'العودة إلى صفحة المانغا', title: 'العودة' }, icon('arrow-right')),
     el('div', { class: 'reader-title' },
-      el('strong', {}, `ط§ظ„ظپطµظ„ ${ch.number}${ch.title ? ` â€” ${ch.title}` : ''}`),
-      el('span', {}, `${displayTitle(manga)}${manga.position ? ` آ· ط§ظ„ظپطµظ„ ${manga.position} ظ…ظ† ${manga.chapters_total}` : ''}`)
+      el('strong', {}, `الفصل ${ch.number}${ch.title ? ` — ${ch.title}` : ''}`),
+      el('span', {}, `${displayTitle(manga)}${manga.position ? ` · الفصل ${manga.position} من ${manga.chapters_total}` : ''}`)
     ),
     el('div', { class: 'reader-tools' }, modePagesBtn, modeScrollBtn, zoomBtn, spreadBtn, dirBtn, origBtn, downloadBtn, editorBtn, translateBtn)
   );
@@ -1396,12 +1899,12 @@ function openReaderDom(reader) {
   const main = el('div', { class: 'reader-main' }, stage, banner);
 
   // ---- bottom bar ----
-  const prevPageBtn = el('button', { class: 'reader-btn', type: 'button', title: 'ط§ظ„طµظپط­ط© ط§ظ„ط³ط§ط¨ظ‚ط©', 'aria-label': 'ط§ظ„طµظپط­ط© ط§ظ„ط³ط§ط¨ظ‚ط©', onclick: () => readerStep(reader, -1) }, icon('chevron-right'));
-  const nextPageBtn = el('button', { class: 'reader-btn', type: 'button', title: 'ط§ظ„طµظپط­ط© ط§ظ„طھط§ظ„ظٹط©', 'aria-label': 'ط§ظ„طµظپط­ط© ط§ظ„طھط§ظ„ظٹط©', onclick: () => readerStep(reader, 1) }, icon('chevron-left'));
+  const prevPageBtn = el('button', { class: 'reader-btn', type: 'button', title: 'الصفحة السابقة', 'aria-label': 'الصفحة السابقة', onclick: () => readerStep(reader, -1) }, icon('chevron-right'));
+  const nextPageBtn = el('button', { class: 'reader-btn', type: 'button', title: 'الصفحة التالية', 'aria-label': 'الصفحة التالية', onclick: () => readerStep(reader, 1) }, icon('chevron-left'));
   const counter = el('span', { class: 'page-counter' });
   const range = el('input', {
     type: 'range', min: '0', max: String(pages - 1), step: '1', value: String(reader.index),
-    'aria-label': 'ط§ظ„طھظ†ظ‚ظ„ ط¨ظٹظ† ط§ظ„طµظپط­ط§طھ',
+    'aria-label': 'التنقل بين الصفحات',
     oninput: (e) => {
       const target = Number(e.target.value);
       if (reader.mode === 'paged') goPage(reader, target);
@@ -1415,10 +1918,10 @@ function openReaderDom(reader) {
   });
 
   const chapterNav = el('div', { class: 'reader-chapter-nav' },
-    ch.prev_id ? el('a', { class: 'reader-btn', href: `#/read/${ch.prev_id}`, title: 'ط§ظ„ظپطµظ„ ط§ظ„ط³ط§ط¨ظ‚', 'aria-label': 'ط§ظ„ظپطµظ„ ط§ظ„ط³ط§ط¨ظ‚' }, icon('chevron-right')) : null);
+    ch.prev_id ? el('a', { class: 'reader-btn', href: `#/read/${ch.prev_id}`, title: 'الفصل السابق', 'aria-label': 'الفصل السابق' }, icon('chevron-right')) : null);
   const endActions = el('div', { class: 'reader-end-actions' },
-    el('button', { class: 'reader-btn wide', type: 'button', title: 'ط§ظ„ط¹ظˆط¯ط© ط¥ظ„ظ‰ ظ‚ط§ط¦ظ…ط© ط§ظ„ظپطµظˆظ„', onclick: () => { location.hash = manga.id ? `#/manga/${encodeURIComponent(manga.id)}` : '#/'; } }, icon('book'), el('span', {}, 'ط§ظ„ظپطµظˆظ„')),
-    ch.next_id ? el('a', { class: 'reader-btn cta wide', href: `#/read/${ch.next_id}`, title: 'ط§ظ„ظپطµظ„ ط§ظ„طھط§ظ„ظٹ' }, icon('chevron-left'), el('span', {}, 'ط§ظ„ظپطµظ„ ط§ظ„طھط§ظ„ظٹ')) : null
+    el('button', { class: 'reader-btn wide', type: 'button', title: 'العودة إلى قائمة الفصول', onclick: () => { location.hash = manga.id ? `#/manga/${encodeURIComponent(manga.id)}` : '#/'; } }, icon('book'), el('span', {}, 'الفصول')),
+    ch.next_id ? el('a', { class: 'reader-btn cta wide', href: `#/read/${ch.next_id}`, title: 'الفصل التالي' }, icon('chevron-left'), el('span', {}, 'الفصل التالي')) : null
   );
   const bar = el('div', { class: 'reader-bar' },
     chapterNav,
@@ -1483,20 +1986,20 @@ function renderReaderControls(reader) {
   dom.zoomBtn.classList.toggle('hidden', mode === 'webtoon');
   const canTranslate = !reader.ch.is_translated && reader.ch.status !== 'queued' && reader.ch.status !== 'translating';
   dom.translateBtn.classList.toggle('hidden', !canTranslate);
-  dom.translateBtn.title = reader.ch.status === 'failed' ? 'ط¥ط¹ط§ط¯ط© ظ…ط­ط§ظˆظ„ط© ط§ظ„طھط±ط¬ظ…ط©' : 'طھط±ط¬ظ…ط© ظ‡ط°ط§ ط§ظ„ظپطµظ„ ط¥ظ„ظ‰ ط§ظ„ط¹ط±ط¨ظٹط©';
+  dom.translateBtn.title = reader.ch.status === 'failed' ? 'إعادة محاولة الترجمة' : 'ترجمة هذا الفصل إلى العربية';
   const canToggleSource = Boolean(reader.ch.is_translated) && reader.ch.language !== 'ar';
   dom.origBtn.classList.toggle('hidden', !canToggleSource);
   dom.origBtn.classList.toggle('active', canToggleSource && reader.showOriginal);
-  dom.origBtn.querySelector('span').textContent = reader.showOriginal ? 'ط§ظ„ط¹ط±ط¨ظٹط©' : 'ط§ظ„ط£طµظ„';
-  dom.origBtn.title = reader.showOriginal ? 'ط§ظ„ط¹ظˆط¯ط© ط¥ظ„ظ‰ ط§ظ„طھط±ط¬ظ…ط© ط§ظ„ط¹ط±ط¨ظٹط©' : 'ط¹ط±ط¶ ط§ظ„طµظپط­ط§طھ ط§ظ„ط£طµظ„ظٹط© ط¯ظˆظ† طھط±ط¬ظ…ط©';
+  dom.origBtn.querySelector('span').textContent = reader.showOriginal ? 'العربية' : 'الأصل';
+  dom.origBtn.title = reader.showOriginal ? 'العودة إلى الترجمة العربية' : 'عرض الصفحات الأصلية دون ترجمة';
 
   const paged = mode === 'paged';
   const isLtr = reader.dir === 'ltr';
   dom.spreadBtn.classList.toggle('hidden', !paged);
   dom.spreadBtn.classList.toggle('active', paged && reader.spread);
   dom.dirBtn.classList.toggle('hidden', !paged);
-  dom.dirBtn.querySelector('span').textContent = isLtr ? 'ظٹط³ط§ط± â†گ ظٹظ…ظٹظ†' : 'ظٹظ…ظٹظ† â†گ ظٹط³ط§ط±';
-  dom.dirBtn.title = isLtr ? 'ط§ظ„ط§طھط¬ط§ظ‡ ط§ظ„ط­ط§ظ„ظٹ: ظ…ظ† ط§ظ„ظٹط³ط§ط± ط¥ظ„ظ‰ ط§ظ„ظٹظ…ظٹظ† â€” ط§ط¶ط؛ط· ظ„ظ„طھط¨ط¯ظٹظ„' : 'ط§ظ„ط§طھط¬ط§ظ‡ ط§ظ„ط­ط§ظ„ظٹ: ظ…ظ† ط§ظ„ظٹظ…ظٹظ† ط¥ظ„ظ‰ ط§ظ„ظٹط³ط§ط± â€” ط§ط¶ط؛ط· ظ„ظ„طھط¨ط¯ظٹظ„';
+  dom.dirBtn.querySelector('span').textContent = isLtr ? 'يسار ← يمين' : 'يمين ← يسار';
+  dom.dirBtn.title = isLtr ? 'الاتجاه الحالي: من اليسار إلى اليمين — اضغط للتبديل' : 'الاتجاه الحالي: من اليمين إلى اليسار — اضغط للتبديل';
   // Bottom pager arrows should match the reading direction.
   const setChevron = (btn, name) => {
     const use = btn && btn.querySelector('use');
@@ -1505,12 +2008,13 @@ function renderReaderControls(reader) {
   setChevron(dom.prevPageBtn, isLtr ? 'chevron-left' : 'chevron-right');
   setChevron(dom.nextPageBtn, isLtr ? 'chevron-right' : 'chevron-left');
 
-  dom.downloadBtn.classList.toggle('active', Boolean(reader.ch.downloaded));
+  const savedOffline = Boolean(reader.ch.downloaded || reader.ch.offlineLocal);
+  dom.downloadBtn.classList.toggle('active', savedOffline);
   const dlLabel = dom.downloadBtn.querySelector('span');
-  if (dlLabel) dlLabel.textContent = reader.ch.downloaded ? 'ظ…ط­ظپظˆط¸' : 'ط­ظپط¸';
-  dom.downloadBtn.title = reader.ch.downloaded
-    ? 'ظ‡ط°ط§ ط§ظ„ظپطµظ„ ظ…ط­ظپظˆط¸ ط¹ظ„ظ‰ ط§ظ„ط¬ظ‡ط§ط² ظ„ظ„ظ‚ط±ط§ط،ط© ط¯ظˆظ† ط§طھطµط§ظ„'
-    : 'ط­ظپط¸ طµظپط­ط§طھ ط§ظ„ظپطµظ„ ط¹ظ„ظ‰ ط§ظ„ط¬ظ‡ط§ط² ظ„ظ„ظ‚ط±ط§ط،ط© ط¯ظˆظ† ط§طھطµط§ظ„';
+  if (dlLabel && !reader.savingOffline) dlLabel.textContent = savedOffline ? 'محفوظ' : 'حفظ';
+  dom.downloadBtn.title = savedOffline
+    ? 'هذا الفصل محفوظ للقراءة دون اتصال — اضغط لتحديث النسخة المحفوظة'
+    : 'حفظ صفحات الفصل على هذا الجهاز للقراءة دون اتصال';
 
   const canEdit = Boolean(reader.ch.is_translated) && reader.ch.language !== 'ar' && paged;
   dom.editorBtn.classList.toggle('hidden', !canEdit);
@@ -1551,21 +2055,96 @@ function toggleReaderDir(reader) {
 
 async function downloadChapterOffline(reader) {
   const btn = reader.dom.downloadBtn;
-  if (!btn || btn.disabled) return;
+  if (!btn || btn.disabled || reader.savingOffline) return;
+  reader.savingOffline = true;
   btn.disabled = true;
   const label = btn.querySelector('span');
-  if (label) label.textContent = 'ط¬ط§ط±ظچ ط§ظ„ط­ظپط¸â€¦';
+  const setLabel = (t) => { if (label) label.textContent = t; };
+  setLabel('جارٍ الحفظ…');
+  const ch = reader.ch;
+  const pages = Number(reader.pages) || 0;
+  const showingOriginal = !ch.is_translated || (reader.showOriginal && ch.language !== 'ar');
+  const version = showingOriginal ? 'orig' : 'ar';
   try {
-    const fresh = await api(`/chapters/${reader.ch.id}/download`, { method: 'POST' });
-    if (state.reader !== reader) return;
-    reader.ch = { ...reader.ch, ...fresh };
-    const count = (fresh.download_result && fresh.download_result.pages) || fresh.pages_count || 0;
-    toast(`ط­ظڈظپط¸طھ ${count} طµظپط­ط© ط¹ظ„ظ‰ ط§ظ„ط¬ظ‡ط§ط² â€” ظٹظ…ظƒظ† ظ‚ط±ط§ط،طھظ‡ط§ ط¯ظˆظ† ط§طھطµط§ظ„ ط¨ط§ظ„ط¥ظ†طھط±ظ†طھ.`, 'success');
+    if (pages <= 0) throw new Error('عدد صفحات الفصل غير معروف بعد.');
+    // 1) Ask the server to cache the original pages too (so the chapter is
+    //    available from the server as well); failures here don't block the local copy.
+    try {
+      await api(`/chapters/${ch.id}/download`, { method: 'POST' });
+    } catch {
+      /* local saving below still works */
+    }
+    // 2) Save every page of the shown version into the on-device store.
+    const pin = getPin();
+    let bytes = 0;
+    for (let i = 0; i < pages; i++) {
+      if (state.reader !== reader) return;
+      setLabel(`حفظ ${i + 1}/${pages}`);
+      const params = new URLSearchParams({ v: version });
+      if (showingOriginal && ch.is_translated) params.set('src', 'orig');
+      const resp = await fetch(`${API}/chapters/${ch.id}/pages/${i}?${params.toString()}`, {
+        headers: pin ? { 'X-Hibr-Pin': pin } : {},
+      });
+      if (!resp.ok) throw new Error(`تعذّر حفظ الصفحة ${i + 1} (${resp.status})`);
+      const blob = await resp.blob();
+      if (!blob || blob.size < 100) throw new Error(`الصفحة ${i + 1} فارغة`);
+      bytes += blob.size;
+      await offlineDb.putPage(ch.id, version, i, blob);
+    }
+    let prev = null;
+    try { prev = await offlineDb.getChapter(ch.id); } catch { prev = null; }
+    const versions = Array.from(new Set([...((prev && prev.versions) || []), version]));
+    const versionsBytes = { ...((prev && prev.versionsBytes) || {}) };
+    versionsBytes[version] = bytes;
+    const totalBytes = Object.values(versionsBytes).reduce((a, b) => a + (Number(b) || 0), 0);
+    const meta = {
+      id: Number(ch.id),
+      chapter_id: Number(ch.id),
+      manga_id: ch.manga ? ch.manga.id : null,
+      manga_title: ch.manga ? displayTitle(ch.manga) : '',
+      number: ch.number,
+      title: ch.title || '',
+      language: ch.language || '',
+      is_translated: Boolean(ch.is_translated),
+      pages_count: pages,
+      versions,
+      versionsBytes,
+      bytes: totalBytes,
+      saved_at: new Date().toISOString(),
+      chapter: {
+        id: ch.id,
+        number: ch.number,
+        title: ch.title || '',
+        language: ch.language || '',
+        is_translated: Boolean(ch.is_translated),
+        pages_count: pages,
+        status: 'ready',
+        read: Boolean(ch.read),
+        last_page: Number(ch.last_page) || 0,
+        manga: ch.manga || null,
+        prev_id: ch.prev_id != null ? ch.prev_id : null,
+        next_id: ch.next_id != null ? ch.next_id : null,
+        position: ch.position != null ? ch.position : null,
+        chapters_total: ch.chapters_total != null ? ch.chapters_total : null,
+      },
+    };
+    await offlineDb.putChapter(meta);
+    const offline = await loadOfflineUrls(ch.id);
+    attachReaderOffline(reader, offline);
+    reader.ch = { ...reader.ch, offlineLocal: true };
+    toast(`حُفظت ${pages} صفحة على هذا الجهاز — يمكن قراءتها دون اتصال بالإنترنت.`, 'success');
   } catch (e) {
-    toast(e.message, 'error');
+    toast(e.message || 'تعذّر حفظ الفصل على الجهاز. تأكد من توفّر مساحة كافية.', 'error');
   }
+  reader.savingOffline = false;
   btn.disabled = false;
-  if (state.reader === reader) renderReaderControls(reader);
+  if (state.reader === reader) {
+    renderReaderControls(reader);
+    if (reader.ch.offlineLocal) {
+      if (reader.mode === 'paged') loadPagedImage(reader, '');
+      else { applyReaderMode(reader); renderReaderControls(reader); }
+    }
+  }
 }
 
 function toggleReaderSource(reader) {
@@ -1635,8 +2214,8 @@ function buildPagedStage(reader) {
   const img2 = el('img', { class: 'page-img second', alt: '', draggable: false });
   const wrap = el('div', { class: 'spread-wrap' }, img, img2);
   const veil = el('div', { class: 'reader-veil' });
-  const prevZone = el('button', { class: 'reader-zone prev', type: 'button', 'aria-label': 'ط§ظ„طµظپط­ط© ط§ظ„ط³ط§ط¨ظ‚ط©', onclick: (e) => { e.stopPropagation(); if (reader.index > 0) readerStep(reader, -1); } }, el('span', {}, icon(isLtr ? 'chevron-left' : 'chevron-right')));
-  const nextZone = el('button', { class: 'reader-zone next', type: 'button', 'aria-label': 'ط§ظ„طµظپط­ط© ط§ظ„طھط§ظ„ظٹط©', onclick: (e) => { e.stopPropagation(); readerStep(reader, 1); } }, el('span', {}, icon(isLtr ? 'chevron-right' : 'chevron-left')));
+  const prevZone = el('button', { class: 'reader-zone prev', type: 'button', 'aria-label': 'الصفحة السابقة', onclick: (e) => { e.stopPropagation(); if (reader.index > 0) readerStep(reader, -1); } }, el('span', {}, icon(isLtr ? 'chevron-left' : 'chevron-right')));
+  const nextZone = el('button', { class: 'reader-zone next', type: 'button', 'aria-label': 'الصفحة التالية', onclick: (e) => { e.stopPropagation(); readerStep(reader, 1); } }, el('span', {}, icon(isLtr ? 'chevron-right' : 'chevron-left')));
 
   stage.replaceChildren(prevZone, wrap, veil, nextZone);
   Object.assign(reader.dom, { img, img2, wrap, veil, prevZone, nextZone });
@@ -1653,10 +2232,10 @@ function loadPagedImage(reader, bust = '') {
     wrap.classList.toggle('double', second != null);
     wrap.style.direction = reader.dir === 'ltr' ? 'ltr' : 'rtl';
   }
-  veil.replaceChildren(el('div', { class: 'spinner light' }), el('span', {}, second != null ? 'ط¬ط§ط±ظچ طھط­ظ…ظٹظ„ ط§ظ„طµظپط­طھظٹظ†â€¦' : 'ط¬ط§ط±ظچ طھط­ظ…ظٹظ„ ط§ظ„طµظپط­ط©â€¦'));
+  veil.replaceChildren(el('div', { class: 'spinner light' }), el('span', {}, second != null ? 'جارٍ تحميل الصفحتين…' : 'جارٍ تحميل الصفحة…'));
   veil.classList.remove('hidden');
   veil.style.background = '';
-  img.alt = `طµظپط­ط© ${index + 1} ظ…ظ† ${reader.pages}`;
+  img.alt = `صفحة ${index + 1} من ${reader.pages}`;
   img.onload = () => {
     if (state.reader !== reader || reader.index !== index) return;
     veil.classList.add('hidden');
@@ -1674,8 +2253,8 @@ function loadPagedImage(reader, bust = '') {
     veil.classList.remove('hidden');
     veil.style.background = 'rgba(14,13,12,.92)';
     veil.replaceChildren(
-      el('div', { class: 'error-box', style: { maxWidth: '420px' } }, icon('alert'), el('div', {}, 'طھط¹ط°ظ‘ط± طھط­ظ…ظٹظ„ ظ‡ط°ظ‡ ط§ظ„طµظپط­ط©. ظ‚ط¯ ظٹظƒظˆظ† ط§ظ„ظپطµظ„ ط؛ظٹط± ظ…طھط§ط­ ط¹ظ„ظ‰ MangaDex ط£ظˆ ط£ظ† ط§ظ„ط§طھطµط§ظ„ ظ…طھظ‚ط·ط¹.')),
-      el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { reader.retriedFor = null; loadPagedImage(reader, String(Date.now())); } }, icon('sync'), 'ط¥ط¹ط§ط¯ط© ط§ظ„ظ…ط­ط§ظˆظ„ط©')
+      el('div', { class: 'error-box', style: { maxWidth: '420px' } }, icon('alert'), el('div', {}, 'تعذّر تحميل هذه الصفحة. قد يكون الفصل غير متاح على MangaDex أو أن الاتصال متقطع.')),
+      el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { reader.retriedFor = null; loadPagedImage(reader, String(Date.now())); } }, icon('sync'), 'إعادة المحاولة')
     );
   };
   img.src = pageUrl(reader, index, bust);
@@ -1683,7 +2262,7 @@ function loadPagedImage(reader, bust = '') {
   if (img2) {
     if (second != null) {
       img2.classList.remove('hidden');
-      img2.alt = `طµظپط­ط© ${second + 1} ظ…ظ† ${reader.pages}`;
+      img2.alt = `صفحة ${second + 1} من ${reader.pages}`;
       let retried = false;
       img2.onload = () => { img2.classList.remove('hidden'); };
       img2.onerror = () => {
@@ -1737,7 +2316,7 @@ function buildWebtoonStage(reader) {
 
   const pagesEls = [];
   for (let i = 0; i < reader.pages; i++) {
-    const img = el('img', { alt: `طµظپط­ط© ${i + 1}`, draggable: false, decoding: 'async' });
+    const img = el('img', { alt: `صفحة ${i + 1}`, draggable: false, decoding: 'async' });
     const page = el('div', { class: 'webtoon-page', dataset: { index: String(i) }, style: { aspectRatio: '19 / 30' } },
       el('div', { class: 'page-loader' }, el('div', { class: 'spinner' })),
       img
@@ -1752,8 +2331,8 @@ function buildWebtoonStage(reader) {
       const loader = page.querySelector('.page-loader');
       if (loader) {
         loader.replaceChildren(
-          el('span', {}, `طھط¹ط°ظ‘ط± طھط­ظ…ظٹظ„ ط§ظ„طµظپط­ط© ${i + 1}`),
-          el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { img.dataset.loading = ''; img.src = pageUrl(reader, i, String(Date.now())); } }, 'ط¥ط¹ط§ط¯ط© ط§ظ„ظ…ط­ط§ظˆظ„ط©')
+          el('span', {}, `تعذّر تحميل الصفحة ${i + 1}`),
+          el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { img.dataset.loading = ''; img.src = pageUrl(reader, i, String(Date.now())); } }, 'إعادة المحاولة')
         );
         loader.style.flexDirection = 'column';
         loader.style.gap = '10px';
@@ -1864,7 +2443,7 @@ function updateReaderBar(reader) {
   const labelFirst = pair[1] != null ? pair[0] + 1 : reader.index + 1;
   counter.replaceChildren(
     el('span', {}, String(labelFirst)),
-    el('small', {}, pair[1] != null ? `â€“${pair[1] + 1} / ${reader.pages}` : ` / ${reader.pages}`)
+    el('small', {}, pair[1] != null ? `–${pair[1] + 1} / ${reader.pages}` : ` / ${reader.pages}`)
   );
   if (range) range.value = String(reader.index);
   if (prevPageBtn) prevPageBtn.disabled = pair[0] <= 0;
@@ -1881,34 +2460,34 @@ function renderBanner(reader) {
   if (ch.status === 'queued' || ch.status === 'translating') {
     const pct = ch.job ? Math.max(0, Math.min(100, Number(ch.job.progress) || 0)) : 0;
     const isQueued = ch.status === 'queued' || !ch.job || ch.job.status === 'queued';
-    const label = el('span', {}, isQueued ? 'ظپظٹ ظ‚ط§ط¦ظ…ط© ط§ظ†طھط¸ط§ط± ط§ظ„طھط±ط¬ظ…ط©â€¦' : `ط¬ط§ط±ظچ طھط±ط¬ظ…ط© ط§ظ„ظپطµظ„â€¦ ${pct}%`);
+    const label = el('span', {}, isQueued ? 'في قائمة انتظار الترجمة…' : `جارٍ ترجمة الفصل… ${pct}%`);
     const fill = el('i', { style: { width: pct + '%' } });
-    banner.append(el('span', { class: 'spinner light', style: { width: '16px', height: '16px', borderWidth: '2px' } }), label, el('div', { class: 'progress' }, fill), el('small', { style: { opacity: '.68' } }, 'طھظڈط¹ط±ط¶ ط§ظ„ظ†ط³ط®ط© ط§ظ„ط£طµظ„ظٹط© ظ…ط¤ظ‚طھظ‹ط§'));
+    banner.append(el('span', { class: 'spinner light', style: { width: '16px', height: '16px', borderWidth: '2px' } }), label, el('div', { class: 'progress' }, fill), el('small', { style: { opacity: '.68' } }, 'تُعرض النسخة الأصلية مؤقتًا'));
     reader.bannerRefs = { label, fill, isQueued };
   } else if (ch.status === 'paused') {
     banner.append(
       icon('pause'),
-      el('span', {}, 'طھط±ط¬ظ…ط© ظ‡ط°ط§ ط§ظ„ظپطµظ„ ظ…ظˆظ‚ظˆظپط© ظ…ط¤ظ‚طھظ‹ط§.'),
-      el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => requestReaderAction(reader, 'resume', 'ط§ط³طھظڈط¦ظ†ظپطھ ط§ظ„طھط±ط¬ظ…ط©.') }, icon('play'), 'ط§ط³طھط¦ظ†ط§ظپ'),
-      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => requestReaderAction(reader, 'cancel', 'ط£ظڈظ„ط؛ظٹطھ ط§ظ„طھط±ط¬ظ…ط©.') }, 'ط¥ظ„ط؛ط§ط،')
+      el('span', {}, 'ترجمة هذا الفصل موقوفة مؤقتًا.'),
+      el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => requestReaderAction(reader, 'resume', 'استُئنفت الترجمة.') }, icon('play'), 'استئناف'),
+      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => requestReaderAction(reader, 'cancel', 'أُلغيت الترجمة.') }, 'إلغاء')
     );
   } else if (ch.status === 'failed') {
     banner.classList.add('failed');
     banner.append(
       icon('alert'),
-      el('span', {}, `ظپط´ظ„طھ طھط±ط¬ظ…ط© ط§ظ„ظپطµظ„${ch.error ? `: ${ch.error}` : ''}`),
-      el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => requestReaderTranslation(reader) }, icon('sync'), 'ط¥ط¹ط§ط¯ط© ط§ظ„ظ…ط­ط§ظˆظ„ط©')
+      el('span', {}, `فشلت ترجمة الفصل${ch.error ? `: ${ch.error}` : ''}`),
+      el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => requestReaderTranslation(reader) }, icon('sync'), 'إعادة المحاولة')
     );
     const failedPages = Array.isArray(ch.failed_pages) ? ch.failed_pages : [];
     if (failedPages.length) {
       banner.append(el('div', { class: 'failed-pages' },
-        el('span', {}, 'طµظپط­ط§طھ ظپط´ظ„طھ:'),
+        el('span', {}, 'صفحات فشلت:'),
         failedPages.map((p) => el('button', {
           class: 'failed-page-btn',
           type: 'button',
-          title: p.error || 'ط¥ط¹ط§ط¯ط© ظ…ط­ط§ظˆظ„ط© ظ‡ط°ظ‡ ط§ظ„طµظپط­ط©',
+          title: p.error || 'إعادة محاولة هذه الصفحة',
           onclick: () => retryReaderPage(reader, p.index),
-        }, `طµظپط­ط© ${p.index + 1}`))
+        }, `صفحة ${p.index + 1}`))
       ));
     }
   } else {
@@ -1932,7 +2511,7 @@ async function requestReaderAction(reader, action, okMsg) {
 async function retryReaderPage(reader, index) {
   try {
     await api(`/chapters/${reader.ch.id}/pages/${index}/retry`, { method: 'POST' });
-    toast(`ط£ظڈط¹ظٹط¯طھ ظ…ط­ط§ظˆظ„ط© ط§ظ„طµظپط­ط© ${index + 1} â€” ط³طھظڈطھط±ط¬ظ… ط§ظ„طµظپط­ط§طھ ط§ظ„ظ†ط§ظ‚طµط© ظپظ‚ط·.`, 'info');
+    toast(`أُعيدت محاولة الصفحة ${index + 1} — ستُترجم الصفحات الناقصة فقط.`, 'info');
     const fresh = await api('/chapters/' + reader.ch.id);
     if (state.reader !== reader) return;
     applyFreshChapter(reader, fresh);
@@ -1952,7 +2531,7 @@ function updateBannerProgress(reader) {
       return;
     }
     reader.bannerRefs.fill.style.width = pct + '%';
-    if (!queuedNow) reader.bannerRefs.label.textContent = `ط¬ط§ط±ظچ طھط±ط¬ظ…ط© ط§ظ„ظپطµظ„â€¦ ${pct}%`;
+    if (!queuedNow) reader.bannerRefs.label.textContent = `جارٍ ترجمة الفصل… ${pct}%`;
   } else {
     renderBanner(reader);
   }
@@ -1964,7 +2543,7 @@ async function requestReaderTranslation(reader) {
     if (state.reader !== reader) return;
     applyFreshChapter(reader, fresh);
     scheduleReaderPoll(reader);
-    toast('ط¨ط¯ط£طھ ط§ظ„طھط±ط¬ظ…ط© ظپظٹ ط§ظ„ط®ظ„ظپظٹط© â€” ظٹظ…ظƒظ†ظƒ ظ…طھط§ط¨ط¹ط© ط§ظ„ظ‚ط±ط§ط،ط© ط§ظ„ط¢ظ†.', 'info');
+    toast('بدأت الترجمة في الخلفية — يمكنك متابعة القراءة الآن.', 'info');
   } catch (e) {
     toast(e.message, 'error');
   }
@@ -1978,8 +2557,8 @@ async function openBubbleEditor(reader) {
   const modal = el('div', { class: 'modal modal-wide editor-modal', role: 'dialog', 'aria-modal': 'true' });
   mountModal(modal);
   modal.append(
-    modalHeader('طھط¹ط¯ظٹظ„ ظ†طµظˆطµ ط§ظ„ظپظ‚ط§ط¹ط§طھ', `ط§ظ„طµظپط­ط© ${index + 1} â€” ط§ظ„ظپطµظ„ ${ch.number}${manga.title ? ` â€” ${displayTitle(manga)}` : ''}`),
-    el('div', { class: 'editor-loading' }, el('div', { class: 'spinner' }), el('span', {}, 'ط¬ط§ط±ظچ طھط­ظ„ظٹظ„ ط§ظ„طµظپط­ط© ظˆطھط­ظ…ظٹظ„ ط§ظ„ظ†طµظˆطµâ€¦'))
+    modalHeader('تعديل نصوص الفقاعات', `الصفحة ${index + 1} — الفصل ${ch.number}${manga.title ? ` — ${displayTitle(manga)}` : ''}`),
+    el('div', { class: 'editor-loading' }, el('div', { class: 'spinner' }), el('span', {}, 'جارٍ تحليل الصفحة وتحميل النصوص…'))
   );
 
   let data;
@@ -1996,25 +2575,25 @@ async function openBubbleEditor(reader) {
   const preview = el('img', {
     class: 'editor-preview',
     src: pageUrl(reader, index, String(Date.now())),
-    alt: `ظ…ط¹ط§ظٹظ†ط© ط§ظ„طµظپط­ط© ${index + 1}`,
+    alt: `معاينة الصفحة ${index + 1}`,
   });
   const list = el('div', { class: 'editor-list' });
   const skipText = (b) => {
     if (b.overflow || b.skipped === 'fit') {
-      return ['ظ„ظ… ظٹظڈط±ط³ظ…', 'ظ„ظ… ظٹطھط³ط¹ ط§ظ„ظ†طµ ط¯ط§ط®ظ„ ط§ظ„ظپظ‚ط§ط¹ط© ط¯ظˆظ† طھطµط؛ظٹط±ظ‡ ظƒط«ظٹط±ظ‹ط§طŒ ظ„ط°ط§ طھظڈط±ظƒطھ ط§ظ„ظپظ‚ط§ط¹ط© ط§ظ„ط£طµظ„ظٹط© ظƒظ…ط§ ظ‡ظٹ ط¯ظˆظ† ط±ط³ظ…'];
+      return ['لم يُرسم', 'لم يتسع النص داخل الفقاعة دون تصغيره كثيرًا، لذا تُركت الفقاعة الأصلية كما هي دون رسم'];
     }
     if (b.rendered === false && b.skipped === 'merged') {
-      return ['ظ…ط¯ظ…ط¬', 'ظ†طµ ظ‡ط°ظ‡ ط§ظ„ظپظ‚ط§ط¹ط© ظ…ط¯ظ…ط¬ ظ…ط¹ ظ†طµ ظپظ‚ط§ط¹ط© ظ…ط¬ط§ظˆط±ط© ظپظٹ ظ†ظپط³ ط§ظ„ظپظ‚ط§ط¹ط©'];
+      return ['مدمج', 'نص هذه الفقاعة مدمج مع نص فقاعة مجاورة في نفس الفقاعة'];
     }
     if (b.rendered === false && b.skipped && b.skipped !== 'hidden' && b.skipped !== 'empty') {
       const why = {
-        credit: 'ط³ط·ط± ط­ظ‚ظˆظ‚ ط£ظˆ ط¥ظ‡ط¯ط§ط، ظ…ظ† ظپط±ظٹظ‚ ط§ظ„طھط±ط¬ظ…ط©طŒ ظٹظڈطھط±ظƒ ظƒظ…ط§ ظ‡ظˆ ظپظٹ ط§ظ„ط£طµظ„',
-        art: 'ظ†طµ ظپظ†ظٹ ط£ظˆ ط´ط¹ط§ط± ط£ظˆ ظ…ط¤ط«ط± طµظˆطھظٹ ط¬ط²ط، ظ…ظ† ط§ظ„ط±ط³ظ…طŒ ظٹظڈطھط±ظƒ ظƒظ…ط§ ظ‡ظˆ',
-        background: 'ط§ظ„ظ†طµ ظپظˆظ‚ ط±ط³ظ… ظ…ط²ط¯ط­ظ… ظ„ط§ ظٹظ…ظƒظ† ظ…ط³ط­ظ‡ ط¯ظˆظ† ط¥طھظ„ط§ظپ ط§ظ„طµظˆط±ط©طŒ طھظڈط±ظƒ ظƒظ…ط§ ظ‡ظˆ',
-        junk: 'ط´ط¸ظٹط© ظ†طµ ظ‚طµظٹط±ط© ظ…ط¨طھظˆط±ط© ظ…ظ† OCR ظ„ط§ طھظڈط¹ط¯ ط¬ظ…ظ„ط© ط­ظˆط§ط±طŒ طھظڈط±ظƒطھ ظƒظ…ط§ ظ‡ظٹ',
-        error: 'طھط¹ط°ظ‘ط± ط±ط³ظ… ظ‡ط°ط§ ط§ظ„ظ†طµطŒ طھظڈط±ظƒ ط§ظ„ط£طµظ„ ظƒظ…ط§ ظ‡ظˆ',
-      }[b.skipped] || 'ظ„ظ… ظٹظڈط±ط³ظ… ظ‡ط°ط§ ط§ظ„ظ†طµطŒ طھظڈط±ظƒ ط§ظ„ط£طµظ„ ظƒظ…ط§ ظ‡ظˆ';
-      return ['ط£ظڈط¨ظ‚ظٹ ط§ظ„ط£طµظ„', why];
+        credit: 'سطر حقوق أو إهداء من فريق الترجمة، يُترك كما هو في الأصل',
+        art: 'نص فني أو شعار أو مؤثر صوتي جزء من الرسم، يُترك كما هو',
+        background: 'النص فوق رسم مزدحم لا يمكن مسحه دون إتلاف الصورة، تُرك كما هو',
+        junk: 'شظية نص قصيرة مبتورة من OCR لا تُعد جملة حوار، تُركت كما هي',
+        error: 'تعذّر رسم هذا النص، تُرك الأصل كما هو',
+      }[b.skipped] || 'لم يُرسم هذا النص، تُرك الأصل كما هو';
+      return ['أُبقي الأصل', why];
     }
     return null;
   };
@@ -2023,17 +2602,17 @@ async function openBubbleEditor(reader) {
     const skip = skipText(b);
     const area = el('textarea', {
       class: 'editor-text', rows: '2', dir: 'rtl', value: b.translated || '',
-      'aria-label': `ظ†طµ ط§ظ„ظپظ‚ط§ط¹ط© ${(list.childElementCount || 0) + 1}`,
+      'aria-label': `نص الفقاعة ${(list.childElementCount || 0) + 1}`,
     });
     const hide = el('input', { type: 'checkbox', checked: Boolean(b.hidden) });
-    const kind = b.sfx ? 'ظ…ط¤ط«ط± طµظˆطھظٹ' : 'ط­ظˆط§ط±';
+    const kind = b.sfx ? 'مؤثر صوتي' : 'حوار';
     const box = el('div', { class: 'editor-block' + (b.hidden ? ' is-hidden' : '') },
       el('div', { class: 'editor-block-head' },
         el('span', { class: 'editor-block-no' }, `#${list.childElementCount + 1}`),
-        el('span', { class: 'editor-orig', dir: 'ltr', title: 'ط§ظ„ظ†طµ ط§ظ„ط£طµظ„ظٹ ظ…ظ† ط§ظ„طµظˆط±ط©' }, b.text || ''),
+        el('span', { class: 'editor-orig', dir: 'ltr', title: 'النص الأصلي من الصورة' }, b.text || ''),
         el('span', { class: 'chip chip-soft' }, kind),
         skip ? el('span', { class: 'editor-overflow', title: skip[1] }, skip[0]) : null,
-        el('label', { class: 'editor-hide-check', title: 'ط¥ط®ظپط§ط، ط§ظ„ظ†طµ ظ…ظ† ط§ظ„طµظپط­ط© (طھظڈطھط±ظƒ ط§ظ„ظپظ‚ط§ط¹ط© ط§ظ„ط£طµظ„ظٹط©)' }, hide, el('span', {}, 'ط¥ط®ظپط§ط،'))
+        el('label', { class: 'editor-hide-check', title: 'إخفاء النص من الصفحة (تُترك الفقاعة الأصلية)' }, hide, el('span', {}, 'إخفاء'))
       ),
       area
     );
@@ -2044,10 +2623,10 @@ async function openBubbleEditor(reader) {
 
   if (!blocks.some((b) => b && b.text)) {
     list.append(el('div', { class: 'empty', style: { padding: '26px 16px' } },
-      el('p', {}, 'ظ„ظ… ظ†ط¹ط«ط± ط¹ظ„ظ‰ ظ†طµظˆطµ ظ‚ط§ط¨ظ„ط© ظ„ظ„طھط¹ط¯ظٹظ„ ظپظٹ ظ‡ط°ظ‡ ط§ظ„طµظپط­ط©.')));
+      el('p', {}, 'لم نعثر على نصوص قابلة للتعديل في هذه الصفحة.')));
   }
 
-  const saveBtn = el('button', { class: 'btn btn-primary', type: 'button' }, icon('check'), 'ط­ظپط¸ ظˆط¥ط¹ط§ط¯ط© ط±ط³ظ… ط§ظ„طµظپط­ط©');
+  const saveBtn = el('button', { class: 'btn btn-primary', type: 'button' }, icon('check'), 'حفظ وإعادة رسم الصفحة');
   saveBtn.addEventListener('click', async () => {
     const patches = blocks.map((b, i) => {
       const row = rows[i];
@@ -2055,26 +2634,26 @@ async function openBubbleEditor(reader) {
       return { translated: row.area.value.trim(), hidden: row.hide.checked };
     });
     saveBtn.disabled = true;
-    saveBtn.replaceChildren(icon('sync', 'spin'), 'ط¬ط§ط±ظچ ط¥ط¹ط§ط¯ط© ط§ظ„ط±ط³ظ…â€¦');
+    saveBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ إعادة الرسم…');
     try {
       await api(`/chapters/${ch.id}/pages/${index}/layout`, { method: 'PUT', body: { blocks: patches } });
       closeModal();
-      toast('ط­ظڈظپط¸ طھط¹ط¯ظٹظ„ ط§ظ„طµظپط­ط© ظˆط£ظڈط¹ظٹط¯ ط±ط³ظ…ظ‡ط§.', 'success');
+      toast('حُفظ تعديل الصفحة وأُعيد رسمها.', 'success');
       reloadReaderPage(reader, String(Date.now()));
     } catch (e) {
       toast(e.message, 'error');
       saveBtn.disabled = false;
-      saveBtn.replaceChildren(icon('check'), 'ط­ظپط¸ ظˆط¥ط¹ط§ط¯ط© ط±ط³ظ… ط§ظ„طµظپط­ط©');
+      saveBtn.replaceChildren(icon('check'), 'حفظ وإعادة رسم الصفحة');
     }
   });
 
   const body = el('div', { class: 'editor-body' }, el('div', { class: 'editor-side' }, preview), list);
   const footer = el('div', { class: 'modal-foot' },
-    el('span', { class: 'modal-note' }, 'ط¹ط¯ظ‘ظ„ ط§ظ„طھط±ط¬ظ…ط© ط£ظˆ ط£ط®ظپظگ ط§ظ„ظ†طµ ط¯ط§ط®ظ„ ط§ظ„ظپظ‚ط§ط¹ط©. ظ„ط§ طھظڈط¹ط§ط¯ طھط±ط¬ظ…ط© ط§ظ„طµظپط­ط© ط¹ظ†ط¯ ط§ظ„ط­ظپط¸ â€” ظٹظڈط¹ط§ط¯ ط±ط³ظ…ظ‡ط§ ظپظ‚ط· ط¨ط§ظ„ظ†طµظˆطµ ط§ظ„ظ…ط¹ط¯ظ‘ظ„ط©.'),
+    el('span', { class: 'modal-note' }, 'عدّل الترجمة أو أخفِ النص داخل الفقاعة. لا تُعاد ترجمة الصفحة عند الحفظ — يُعاد رسمها فقط بالنصوص المعدّلة.'),
     saveBtn
   );
   modal.replaceChildren(
-    modalHeader('طھط¹ط¯ظٹظ„ ظ†طµظˆطµ ط§ظ„ظپظ‚ط§ط¹ط§طھ', `ط§ظ„طµظپط­ط© ${index + 1} â€” ط§ظ„ظپطµظ„ ${ch.number}${manga.title ? ` â€” ${displayTitle(manga)}` : ''}`),
+    modalHeader('تعديل نصوص الفقاعات', `الصفحة ${index + 1} — الفصل ${ch.number}${manga.title ? ` — ${displayTitle(manga)}` : ''}`),
     body,
     footer
   );
@@ -2108,7 +2687,7 @@ function applyFreshChapter(reader, fresh) {
   if (!wasTranslated && merged.is_translated) {
     reader.bannerRefs = null;
     renderBanner(reader);
-    toast('ط§ظƒطھظ…ظ„طھ ط§ظ„طھط±ط¬ظ…ط© ط§ظ„ط¹ط±ط¨ظٹط© ظ„ظ„ظپطµظ„.', 'success');
+    toast('اكتملت الترجمة العربية للفصل.', 'success');
     reader.prefetched = new Set();
     reader.retriedFor = null;
     if (reader.showOriginal) return; // keep viewing the original pages by choice
@@ -2176,7 +2755,13 @@ function teardownReader() {
   if (reader.onKey) window.removeEventListener('keydown', reader.onKey);
   if (reader.onVisibility) document.removeEventListener('visibilitychange', reader.onVisibility);
   // Persist the last page synchronously-ish.
-  flushReaderProgress(reader);
+  if (!reader.offlineOnly) flushReaderProgress(reader);
+  if (reader.offlineUrls && reader.offlineUrls.length) {
+    for (const u of reader.offlineUrls) {
+      try { URL.revokeObjectURL(u); } catch { /* */ }
+    }
+    reader.offlineUrls = [];
+  }
   reader.root.remove();
   document.querySelectorAll('.reader-root').forEach((n) => n.remove());
   document.body.style.overflow = '';
@@ -2228,28 +2813,83 @@ function renderSettingsModal(s) {
   const root = document.getElementById('modal-root');
   const auto = el('input', { type: 'checkbox', checked: Boolean(s.auto_translate_new) });
   const provider = el('select', {}, [
-    ['google', 'Google â€” ط³ط±ظٹط¹ (ظ…ط¹ ط¨ط¯ط§ط¦ظ„ طھظ„ظ‚ط§ط¦ظٹط©)'],
-    ['mymemory', 'MyMemory â€” ط¨ط¯ظٹظ„ ظ…ط¬ط§ظ†ظٹ'],
-    ['local', 'ظ…ط­ظ„ظٹ (Argos) â€” ط¨ط¯ظˆظ† ط¥ظ†طھط±ظ†طھطŒ ط£ط¨ط·ط£'],
-    ['llm', 'ط°ظƒط§ط، ط§طµط·ظ†ط§ط¹ظٹ (OpenAI / Ollama / Gemini) â€” ط£ظپط¶ظ„ ط¬ظˆط¯ط©'],
+    ['google', 'Google — سريع (مع بدائل تلقائية)'],
+    ['mymemory', 'MyMemory — بديل مجاني'],
+    ['local', 'محلي (Argos) — بدون إنترنت، أبطأ'],
+    ['llm', 'ذكاء اصطناعي (OpenAI / Ollama / Gemini) — أفضل جودة'],
   ].map(([val, label]) => el('option', { value: val, selected: s.translation_provider === val }, label)));
-  const poll = el('input', { type: 'number', min: '2', max: '720', step: '1', value: String(Math.round(Number(s.poll_minutes) || 20)), style: { width: '110px' }, 'aria-label': 'ظپط§طµظ„ ط§ظ„ظپط­طµ ط¨ط§ظ„ط¯ظ‚ط§ط¦ظ‚' });
+  const poll = el('input', { type: 'number', min: '2', max: '720', step: '1', value: String(Math.round(Number(s.poll_minutes) || 20)), style: { width: '110px' }, 'aria-label': 'فاصل الفحص بالدقائق' });
 
   // ---- LLM provider fields ----
-  const llmBase = el('input', { type: 'url', class: 'field-input', dir: 'ltr', placeholder: 'http://localhost:11434/v1', value: s.llm_base_url || '', 'aria-label': 'ط¹ظ†ظˆط§ظ† ط®ط¯ظ…ط© ط§ظ„ط°ظƒط§ط، ط§ظ„ط§طµط·ظ†ط§ط¹ظٹ' });
-  const llmModel = el('input', { type: 'text', class: 'field-input', dir: 'ltr', placeholder: 'qwen2.5:7b ط£ظˆ gemini-2.5-flash', value: s.llm_model || '', 'aria-label': 'ط§ط³ظ… ط§ظ„ظ†ظ…ظˆط°ط¬' });
+  const llmBase = el('input', { type: 'url', class: 'field-input', dir: 'ltr', placeholder: 'http://localhost:11434/v1', value: s.llm_base_url || '', 'aria-label': 'عنوان خدمة الذكاء الاصطناعي' });
+  const llmModel = el('input', { type: 'text', class: 'field-input', dir: 'ltr', placeholder: 'qwen2.5:7b أو gemini-2.5-flash', value: s.llm_model || '', 'aria-label': 'اسم النموذج' });
   const llmKey = el('input', {
     type: 'password', class: 'field-input', dir: 'ltr', autocomplete: 'off',
-    placeholder: s.llm_api_key_set ? 'ظ…ظپطھط§ط­ ظ…ط­ظپظˆط¸ â€” ط§طھط±ظƒظ‡ ظپط§ط±ط؛ظ‹ط§ ظ„ظ„ط¥ط¨ظ‚ط§ط، ط¹ظ„ظٹظ‡' : 'ظ…ظپطھط§ط­ API (ط؛ظٹط± ظ…ط·ظ„ظˆط¨ ظ…ط¹ Ollama ط§ظ„ظ…ط­ظ„ظٹ)',
-    'aria-label': 'ظ…ظپطھط§ط­ API',
+    placeholder: s.llm_api_key_set ? 'مفتاح محفوظ — اتركه فارغًا للإبقاء عليه' : 'مفتاح API (غير مطلوب مع Ollama المحلي)',
+    'aria-label': 'مفتاح API',
   });
+  // ---- LLM presets + connection test ----
+  const LLM_PRESETS = {
+    gemini: { label: 'Google Gemini (مجاني بحدود)', base: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash', keyHint: 'مفتاح مجاني من Google AI Studio (aistudio.google.com)' },
+    groq: { label: 'Groq (سريع جدًا، مجاني بحدود)', base: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile', keyHint: 'مفتاح مجاني من console.groq.com' },
+    openrouter: { label: 'OpenRouter (نماذج متعددة)', base: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini', keyHint: 'مفتاح من openrouter.ai/keys' },
+    deepseek: { label: 'DeepSeek', base: 'https://api.deepseek.com/v1', model: 'deepseek-chat', keyHint: 'مفتاح من platform.deepseek.com' },
+    openai: { label: 'OpenAI', base: 'https://api.openai.com/v1', model: 'gpt-4o-mini', keyHint: 'مفتاح من platform.openai.com' },
+    ollama: { label: 'Ollama (محلي على جهازك — بدون مفتاح)', base: 'http://localhost:11434/v1', model: 'qwen2.5:7b', keyHint: 'لا يحتاج مفتاحًا' },
+    custom: { label: 'مخصص…', base: '', model: '', keyHint: '' },
+  };
+  const detectLlmPreset = () => {
+    const base = String(s.llm_base_url || '').replace(/\/+$/, '').toLowerCase();
+    if (!base) return 'ollama';
+    for (const [k, p] of Object.entries(LLM_PRESETS)) {
+      if (p.base && p.base.replace(/\/+$/, '').toLowerCase() === base) return k;
+    }
+    return 'custom';
+  };
+  const presetSelect = el('select', { 'aria-label': 'مزوّد الذكاء الاصطناعي الجاهز' },
+    Object.entries(LLM_PRESETS).map(([k, p]) => el('option', { value: k, selected: detectLlmPreset() === k }, p.label)));
+  presetSelect.addEventListener('change', () => {
+    const p = LLM_PRESETS[presetSelect.value];
+    if (p && p.base) {
+      llmBase.value = p.base;
+      llmModel.value = p.model;
+    }
+    if (p && p.keyHint) llmKey.placeholder = p.keyHint;
+    if (presetSelect.value === 'ollama') llmKey.value = '';
+  });
+  const testBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'إرسال جملة قصيرة للتأكد من أن المزوّد يستجيب' }, icon('sparkle'), 'اختبار المزوّد');
+  const testOut = el('span', { class: 'setting-help', dir: 'auto' });
+  testBtn.addEventListener('click', async () => {
+    if (!llmBase.value.trim() || !llmModel.value.trim()) {
+      toast('أدخل عنوان الخدمة واسم النموذج أولًا.', 'error');
+      return;
+    }
+    testBtn.disabled = true;
+    testBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ الاختبار…');
+    testOut.textContent = '';
+    try {
+      const body = { base_url: llmBase.value.trim(), model: llmModel.value.trim() };
+      if (llmKey.value.trim()) body.api_key = llmKey.value.trim();
+      const res = await api('/llm/test', { method: 'POST', body });
+      testOut.textContent = `نجح الاتصال ✓ الترجمة التجريبية: «${res.sample || ''}»`;
+      toast('مزوّد الذكاء الاصطناعي يعمل بنجاح.', 'success');
+    } catch (e) {
+      testOut.textContent = e.message;
+      toast(e.message, 'error');
+    }
+    testBtn.disabled = false;
+    testBtn.replaceChildren(icon('sparkle'), 'اختبار المزوّد');
+  });
+
   const llmBox = el('div', { class: 'llm-box' + (s.translation_provider === 'llm' ? '' : ' hidden') },
-    el('div', { class: 'llm-help' }, 'ظٹظ†ط§ط³ط¨ ط£ظٹ ط®ط¯ظ…ط© ظ…طھظˆط§ظپظ‚ط© ظ…ط¹ OpenAI: Ollama ط§ظ„ظ…ط­ظ„ظٹ (ط¨ط¯ظˆظ† ظ…ظپطھط§ط­)طŒ OpenRouterطŒ Google Gemini (ط¹ط¨ط± ظ†ظ‚ط·ط© ظ†ظ‡ط§ظٹط§طھظ‡ ط§ظ„ظ…طھظˆط§ظپظ‚ط© ظ…ط¹ OpenAI)طŒ ط¥ظ„ط®. ط¹ظ†ط¯ ظپط´ظ„ظ‡ ظ†ط¹ظˆط¯ طھظ„ظ‚ط§ط¦ظٹظ‹ط§ ط¥ظ„ظ‰ Google ط«ظ… ط§ظ„ط¨ط¯ط§ط¦ظ„.'),
+    el('div', { class: 'llm-help' }, 'اختر مزوّدًا جاهزًا (Gemini أو Groq مجانيان بحدود بعدد الطلبات، أو Ollama المحلي بلا إنترنت ومفتاح). يمكنك أيضًا كتابة أي خدمة متوافقة مع OpenAI. عند فشل المزوّد نعود تلقائيًا إلى Google ثم البدائل.'),
     el('div', { class: 'llm-grid' },
-      el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'ط¹ظ†ظˆط§ظ† ط§ظ„ط®ط¯ظ…ط© (Base URL)'), llmBase),
-      el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'ط§ظ„ظ†ظ…ظˆط°ط¬ (Model)'), llmModel),
-      el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'ظ…ظپطھط§ط­ API'), llmKey)
-    )
+      el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'مزوّد جاهز'), presetSelect),
+      el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'عنوان الخدمة (Base URL)'), llmBase),
+      el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'النموذج (Model)'), llmModel),
+      el('label', { class: 'field' }, el('span', { class: 'field-label' }, 'مفتاح API'), llmKey)
+    ),
+    el('div', { class: 'inline-row wrap', style: { marginTop: '10px' } }, testBtn, testOut)
   );
   provider.addEventListener('change', () => llmBox.classList.toggle('hidden', provider.value !== 'llm'));
 
@@ -2259,27 +2899,27 @@ function renderSettingsModal(s) {
   const scaleOut = el('span', { class: 'range-out', dir: 'ltr' }, `${Math.round((Number(s.text_scale) || 1) * 100)}%`);
   const scale = el('input', {
     type: 'range', min: '0.75', max: '1.3', step: '0.05', value: String(Number(s.text_scale) || 1),
-    'aria-label': 'ط­ط¬ظ… ط§ظ„ظ†طµ',
+    'aria-label': 'حجم النص',
     oninput: () => { scaleOut.textContent = `${Math.round(Number(scale.value) * 100)}%`; },
   });
-  const minFont = el('input', { type: 'number', min: '6', max: '24', step: '1', value: String(Number(s.min_font_size) || 10), style: { width: '84px' }, 'aria-label': 'ط£طµط؛ط± ط­ط¬ظ… ط®ط·' });
+  const minFont = el('input', { type: 'number', min: '6', max: '24', step: '1', value: String(Number(s.min_font_size) || 10), style: { width: '84px' }, 'aria-label': 'أصغر حجم خط' });
 
   // ---- notifications ----
   const notifBox = el('div', { class: 'inline-row' });
   const renderNotif = () => {
     notifBox.replaceChildren();
     if (!('Notification' in window)) {
-      notifBox.append(el('span', { class: 'chip chip-soft' }, 'ط؛ظٹط± ظ…ط¯ط¹ظˆظ… ظپظٹ ظ‡ط°ط§ ط§ظ„ظ…طھطµظپط­'));
+      notifBox.append(el('span', { class: 'chip chip-soft' }, 'غير مدعوم في هذا المتصفح'));
       return;
     }
     const perm = Notification.permission;
     if (perm === 'granted') {
       notifBox.append(
-        el('span', { class: 'chip chip-ready' }, icon('check'), 'ط§ظ„ط¥ط´ط¹ط§ط±ط§طھ ظ…ظپط¹ظ‘ظ„ط©'),
-        el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => notifyUser('ط­ظگط¨ظ’ط±', 'ط³طھطµظ„ظƒ ط¥ط´ط¹ط§ط±ط§طھ ط§ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط© ظˆط§ظƒطھظ…ط§ظ„ ط§ظ„طھط±ط¬ظ…ط© ظ‡ظ†ط§.') }, icon('bell'), 'طھط¬ط±ط¨ط©')
+        el('span', { class: 'chip chip-ready' }, icon('check'), 'الإشعارات مفعّلة'),
+        el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => notifyUser('حِبْر', 'ستصلك إشعارات الفصول الجديدة واكتمال الترجمة هنا.') }, icon('bell'), 'تجربة')
       );
     } else if (perm === 'denied') {
-      notifBox.append(el('span', { class: 'chip chip-failed' }, 'ظ…ط­ط¬ظˆط¨ط© ظ…ظ† ط¥ط¹ط¯ط§ط¯ط§طھ ط§ظ„ظ…طھطµظپط­'));
+      notifBox.append(el('span', { class: 'chip chip-failed' }, 'محجوبة من إعدادات المتصفح'));
     } else {
       notifBox.append(el('button', {
         class: 'btn btn-primary btn-sm', type: 'button',
@@ -2287,10 +2927,10 @@ function renderSettingsModal(s) {
           try {
             await Notification.requestPermission();
             renderNotif();
-            if (Notification.permission === 'granted') notifyUser('ط­ظگط¨ظ’ط±', 'ط³طھطµظ„ظƒ ط¥ط´ط¹ط§ط±ط§طھ ط§ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط© ظˆط§ظƒطھظ…ط§ظ„ ط§ظ„طھط±ط¬ظ…ط© ظ‡ظ†ط§.');
+            if (Notification.permission === 'granted') notifyUser('حِبْر', 'ستصلك إشعارات الفصول الجديدة واكتمال الترجمة هنا.');
           } catch { /* */ }
         },
-      }, icon('bell'), 'طھظپط¹ظٹظ„ ط§ظ„ط¥ط´ط¹ط§ط±ط§طھ'));
+      }, icon('bell'), 'تفعيل الإشعارات'));
     }
   };
   renderNotif();
@@ -2302,7 +2942,7 @@ function renderSettingsModal(s) {
       const info = await api('/autostart');
       autoStartBox.replaceChildren();
       if (!info.supported) {
-        autoStartBox.append(el('span', { class: 'chip chip-soft' }, 'ظ…طھط§ط­ ط¹ظ„ظ‰ ظˆظٹظ†ط¯ظˆط² ظپظ‚ط·'));
+        autoStartBox.append(el('span', { class: 'chip chip-soft' }, 'متاح على ويندوز فقط'));
         return;
       }
       const cb = el('input', { type: 'checkbox', checked: Boolean(info.enabled) });
@@ -2311,35 +2951,35 @@ function renderSettingsModal(s) {
         try {
           const res = await api('/autostart', { method: 'POST', body: { enabled: cb.checked } });
           cb.checked = Boolean(res.enabled);
-          toast(res.enabled ? 'ط³ظٹط¹ظ…ظ„ ط­ظگط¨ظ’ط± طھظ„ظ‚ط§ط¦ظٹظ‹ط§ ط¹ظ†ط¯ طھط³ط¬ظٹظ„ ط§ظ„ط¯ط®ظˆظ„ ط¥ظ„ظ‰ ظˆظٹظ†ط¯ظˆط².' : 'ط£ظڈظ„ط؛ظٹ طھط´ط؛ظٹظ„ ط­ظگط¨ظ’ط± ط§ظ„طھظ„ظ‚ط§ط¦ظٹ ط¹ظ†ط¯ ط¨ط¯ط، ط§ظ„طھط´ط؛ظٹظ„.', 'success');
+          toast(res.enabled ? 'سيعمل حِبْر تلقائيًا عند تسجيل الدخول إلى ويندوز.' : 'أُلغي تشغيل حِبْر التلقائي عند بدء التشغيل.', 'success');
         } catch (e) {
           cb.checked = !cb.checked;
           toast(e.message, 'error');
         }
         cb.disabled = false;
       });
-      autoStartBox.append(el('label', { class: 'switch' }, cb, el('span', { class: 'switch-track' })), el('span', { class: 'setting-help' }, 'طھط´ط؛ظٹظ„ ط§ظ„ط®ط§ط¯ظ… ظپظٹ ط§ظ„ط®ظ„ظپظٹط© ط¹ظ†ط¯ طھط³ط¬ظٹظ„ ط§ظ„ط¯ط®ظˆظ„'));
+      autoStartBox.append(el('label', { class: 'switch' }, cb, el('span', { class: 'switch-track' })), el('span', { class: 'setting-help' }, 'تشغيل الخادم في الخلفية عند تسجيل الدخول'));
     } catch {
-      autoStartBox.replaceChildren(el('span', { class: 'chip chip-soft' }, 'طھط¹ط°ظ‘ط± ظ‚ط±ط§ط،ط© ط§ظ„ط­ط§ظ„ط©'));
+      autoStartBox.replaceChildren(el('span', { class: 'chip chip-soft' }, 'تعذّر قراءة الحالة'));
     }
   })();
 
   // ---- storage ----
-  const storageBox = el('div', { class: 'storage-box' }, el('span', { class: 'setting-help' }, 'ط¬ط§ط±ظچ ط­ط³ط§ط¨ ط§ظ„ظ…ط³ط§ط­ط©â€¦'));
-  const keepSelect = el('select', { 'aria-label': 'ط¹ط¯ط¯ ط§ظ„ظپطµظˆظ„ ط§ظ„ط­ط¯ظٹط«ط© ط§ظ„طھظٹ طھظڈط¨ظ‚ظٹ طµظپط­ط§طھظ‡ط§ ط§ظ„ط£طµظ„ظٹط©' }, [
-    ['5', 'ط¥ط¨ظ‚ط§ط، ط§ظ„ط£طµظ„ظٹط© ظ„ط¢ط®ط± 5 ظپطµظˆظ„ ظ…ظ‚ط±ظˆط،ط©'],
-    ['10', 'ط¥ط¨ظ‚ط§ط، ط§ظ„ط£طµظ„ظٹط© ظ„ط¢ط®ط± 10 ظپطµظˆظ„'],
-    ['0', 'ط­ط°ظپ ظƒظ„ ط§ظ„طµظپط­ط§طھ ط§ظ„ط£طµظ„ظٹط© ط§ظ„ظ…طھط±ط¬ظ…ط©'],
+  const storageBox = el('div', { class: 'storage-box' }, el('span', { class: 'setting-help' }, 'جارٍ حساب المساحة…'));
+  const keepSelect = el('select', { 'aria-label': 'عدد الفصول الحديثة التي تُبقي صفحاتها الأصلية' }, [
+    ['5', 'إبقاء الأصلية لآخر 5 فصول مقروءة'],
+    ['10', 'إبقاء الأصلية لآخر 10 فصول'],
+    ['0', 'حذف كل الصفحات الأصلية المترجمة'],
   ].map(([val, label]) => el('option', { value: val }, label)));
   const loadStorage = async () => {
     try {
       const st = await api('/storage');
       storageBox.replaceChildren(
-        el('div', { class: 'storage-row' }, el('span', {}, 'ظƒظ„ ط§ظ„ط¨ظٹط§ظ†ط§طھ'), el('strong', { dir: 'ltr' }, fmtBytes(st.data_bytes))),
-        el('div', { class: 'storage-row' }, el('span', {}, 'ط§ظ„ظپطµظˆظ„ ط§ظ„ظ…ط®ط²ظ†ط©'), el('strong', { dir: 'ltr' }, fmtBytes(st.chapters_bytes))),
-        el('div', { class: 'storage-row' }, el('span', {}, 'ظ…ظ†ظ‡ط§ ط§ظ„طµظپط­ط§طھ ط§ظ„ط£طµظ„ظٹط©'), el('strong', { dir: 'ltr' }, fmtBytes(st.originals_bytes))),
-        el('div', { class: 'storage-row' }, el('span', {}, 'ط§ظ„ط£ط؛ظ„ظپط©'), el('strong', { dir: 'ltr' }, fmtBytes(st.covers_bytes))),
-        el('div', { class: 'storage-row' }, el('span', {}, 'ظ‚ط§ط¹ط¯ط© ط§ظ„ط¨ظٹط§ظ†ط§طھ'), el('strong', { dir: 'ltr' }, fmtBytes(st.db_bytes))),
+        el('div', { class: 'storage-row' }, el('span', {}, 'كل البيانات'), el('strong', { dir: 'ltr' }, fmtBytes(st.data_bytes))),
+        el('div', { class: 'storage-row' }, el('span', {}, 'الفصول المخزنة'), el('strong', { dir: 'ltr' }, fmtBytes(st.chapters_bytes))),
+        el('div', { class: 'storage-row' }, el('span', {}, 'منها الصفحات الأصلية'), el('strong', { dir: 'ltr' }, fmtBytes(st.originals_bytes))),
+        el('div', { class: 'storage-row' }, el('span', {}, 'الأغلفة'), el('strong', { dir: 'ltr' }, fmtBytes(st.covers_bytes))),
+        el('div', { class: 'storage-row' }, el('span', {}, 'قاعدة البيانات'), el('strong', { dir: 'ltr' }, fmtBytes(st.db_bytes))),
         el('div', { class: 'storage-path', dir: 'ltr' }, st.data_dir || '')
       );
     } catch (e) {
@@ -2349,59 +2989,121 @@ function renderSettingsModal(s) {
   loadStorage();
   const cleanupBtn = el('button', {
     class: 'btn btn-ghost btn-sm', type: 'button',
-    title: 'ط­ط°ظپ ط§ظ„طµظپط­ط§طھ ط§ظ„ط£طµظ„ظٹط© ط§ظ„ظ…ط®ط²ظ†ط© ظ„ظ„ظپطµظˆظ„ ط§ظ„ظ…طھط±ط¬ظ…ط© ط§ظ„ظ‚ط¯ظٹظ…ط© (طھط¨ظ‚ظ‰ ط§ظ„طµظپط­ط§طھ ط§ظ„ط¹ط±ط¨ظٹط©)',
+    title: 'حذف الصفحات الأصلية المخزنة للفصول المترجمة القديمة (تبقى الصفحات العربية)',
     onclick: async () => {
-      if (!window.confirm('ط³ظٹطھظ… ط­ط°ظپ ط§ظ„طµظپط­ط§طھ ط§ظ„ط£طµظ„ظٹط© ط§ظ„ظ…ط®ط²ظ†ط© ظ„ظ„ظپطµظˆظ„ ط§ظ„ظ…طھط±ط¬ظ…ط© ط§ظ„ظ‚ط¯ظٹظ…ط©. ط§ظ„طµظپط­ط§طھ ط§ظ„ط¹ط±ط¨ظٹط© طھط¨ظ‚ظ‰ ط³ظ„ظٹظ…ط©طŒ ظˆطھظڈط¹ط§ط¯ ط§ظ„طµظپط­ط§طھ ط§ظ„ط£طµظ„ظٹط© طھظ„ظ‚ط§ط¦ظٹظ‹ط§ ط¹ظ†ط¯ ط·ظ„ط¨ظ‡ط§.')) return;
+      if (!window.confirm('سيتم حذف الصفحات الأصلية المخزنة للفصول المترجمة القديمة. الصفحات العربية تبقى سليمة، وتُعاد الصفحات الأصلية تلقائيًا عند طلبها.')) return;
       cleanupBtn.disabled = true;
       try {
         const res = await api('/storage/cleanup', { method: 'POST', body: { keep_recent: Number(keepSelect.value) || 0 } });
-        toast(`ط­ظڈط±ظ‘ط±طھ ${fmtBytes(res.freed_bytes)} ظ…ظ† ${res.chapters_cleaned} ظپطµظ„ظ‹ط§.`, 'success');
+        toast(`حُرّرت ${fmtBytes(res.freed_bytes)} من ${res.chapters_cleaned} فصلًا.`, 'success');
         await loadStorage();
       } catch (e) {
         toast(e.message, 'error');
       }
       cleanupBtn.disabled = false;
     },
-  }, icon('trash'), 'طھظ†ط¸ظٹظپ ط§ظ„طµظپط­ط§طھ ط§ظ„ط£طµظ„ظٹط© ط§ظ„ظ‚ط¯ظٹظ…ط©');
+  }, icon('trash'), 'تنظيف الصفحات الأصلية القديمة');
 
   // ---- backup / restore ----
   const restoreInput = el('input', { type: 'file', accept: '.zip,application/zip', class: 'hidden' });
-  const restoreBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => restoreInput.click() }, icon('sync'), 'ط§ط³طھط¹ط§ط¯ط© ظ†ط³ط®ط© ط§ط­طھظٹط§ط·ظٹط©');
+  const restoreBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => restoreInput.click() }, icon('sync'), 'استعادة نسخة احتياطية');
   restoreInput.addEventListener('change', async () => {
     const file = restoreInput.files && restoreInput.files[0];
     restoreInput.value = '';
     if (!file) return;
-    if (!window.confirm(`ط§ط³طھط¹ط§ط¯ط© آ«${file.name}آ»طں\nط³ظٹظڈط³طھط¨ط¯ظ„ ط§ظ„ظ…ظƒطھط¨ط© ظˆظ‚ط§ط¹ط¯ط© ط§ظ„ط¨ظٹط§ظ†ط§طھ ط§ظ„ط­ط§ظ„ظٹط© ط¨ظ…ط­طھظˆظ‰ ط§ظ„ظ†ط³ط®ط© ط§ظ„ط§ط­طھظٹط§ط·ظٹط©.`)) return;
+    if (!window.confirm(`استعادة «${file.name}»؟\nسيُستبدل المكتبة وقاعدة البيانات الحالية بمحتوى النسخة الاحتياطية.`)) return;
     restoreBtn.disabled = true;
-    restoreBtn.replaceChildren(icon('sync', 'spin'), 'ط¬ط§ط±ظچ ط§ظ„ط§ط³طھط¹ط§ط¯ط©â€¦');
+    restoreBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ الاستعادة…');
     try {
       const buf = await file.arrayBuffer();
-      const resp = await fetch(API + '/backup/restore', { method: 'POST', headers: { 'Content-Type': 'application/zip' }, body: buf });
+      const restoreHeaders = { 'Content-Type': 'application/zip' };
+      if (getPin()) restoreHeaders['X-Hibr-Pin'] = getPin();
+      const resp = await fetch(API + '/backup/restore', { method: 'POST', headers: restoreHeaders, body: buf });
       let payload = null;
       try { payload = await resp.json(); } catch { /* */ }
-      if (!resp.ok) throw new Error((payload && payload.detail) || `ظپط´ظ„طھ ط§ظ„ط§ط³طھط¹ط§ط¯ط© (${resp.status})`);
-      toast('ط§ط³طھظڈط¹ظٹط¯طھ ط§ظ„ظ†ط³ط®ط© ط§ظ„ط§ط­طھظٹط§ط·ظٹط© ط¨ظ†ط¬ط§ط­ â€” ط³ظ†ط¹ظٹط¯ طھط­ظ…ظٹظ„ ط§ظ„طھط·ط¨ظٹظ‚.', 'success');
+      if (!resp.ok) throw new Error((payload && payload.detail) || `فشلت الاستعادة (${resp.status})`);
+      toast('استُعيدت النسخة الاحتياطية بنجاح — سنعيد تحميل التطبيق.', 'success');
       setTimeout(() => { try { location.reload(); } catch { /* */ } }, 700);
     } catch (e) {
       toast(e.message, 'error');
       restoreBtn.disabled = false;
-      restoreBtn.replaceChildren(icon('sync'), 'ط§ط³طھط¹ط§ط¯ط© ظ†ط³ط®ط© ط§ط­طھظٹط§ط·ظٹط©');
+      restoreBtn.replaceChildren(icon('sync'), 'استعادة نسخة احتياطية');
     }
   });
   const backupBox = el('div', { class: 'inline-row wrap' },
-    el('a', { class: 'btn btn-ghost btn-sm', href: '/api/backup', download: '', title: 'طھظ†ط²ظٹظ„ ظ…ظ„ظپ ZIP ظٹط­طھظˆظٹ ظ‚ط§ط¹ط¯ط© ط§ظ„ط¨ظٹط§ظ†ط§طھ ظˆط§ظ„ط£ط؛ظ„ظپط©' }, icon('download'), 'طھظ†ط²ظٹظ„ ظ†ط³ط®ط© ط§ط­طھظٹط§ط·ظٹط©'),
+    s.storage_backend === 'postgres'
+      ? el('span', { class: 'setting-help' }, 'الخادم يستخدم PostgreSQL — النسخ الاحتياطي والاستعادة المحليان معطّلان هنا؛ استخدم نسخ قاعدة البيانات من لوحة مزوّد الاستضافة.')
+      : null,
+    el('a', { class: 'btn btn-ghost btn-sm', href: withPin(API + '/backup'), download: '', title: 'تنزيل ملف ZIP يحتوي قاعدة البيانات والأغلفة' }, icon('download'), 'تنزيل نسخة احتياطية'),
     restoreBtn,
     restoreInput
   );
 
+  // ---- on-device offline chapters ----
+  const offlineBox = el('div', { class: 'activity-list offline-list' }, el('span', { class: 'setting-help' }, 'جارٍ القراءة…'));
+  const loadOfflineList = async () => {
+    let items;
+    try {
+      items = await offlineDb.listChapters();
+    } catch {
+      offlineBox.replaceChildren(el('span', { class: 'setting-help' }, 'التخزين المحلي لهذا الجهاز غير متاح هنا.'));
+      return;
+    }
+    items = (items || []).slice().sort((a, b) => String(b.saved_at || '').localeCompare(String(a.saved_at || '')));
+    if (!items.length) {
+      offlineBox.replaceChildren(el('span', { class: 'setting-help' }, 'لا توجد فصول محفوظة على هذا الجهاز بعد. افتح أي فصل واضغط زر «حفظ» في القارئ لتنزيله.'));
+      return;
+    }
+    offlineBox.replaceChildren();
+    for (const it of items) {
+      const del = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', title: 'حذف النسخة المحفوظة من الجهاز', 'aria-label': `حذف الفصل ${it.number} من الجهاز` }, icon('trash'));
+      del.addEventListener('click', async () => {
+        del.disabled = true;
+        try {
+          await offlineDb.deleteChapter(it.id);
+          if (state.reader && state.reader.ch && Number(state.reader.ch.id) === Number(it.id)) {
+            state.reader.ch.offlineLocal = false;
+            attachReaderOffline(state.reader, null);
+          }
+          toast('حُذف الفصل المحفوظ من هذا الجهاز.', 'success');
+        } catch (e) {
+          toast('تعذّر الحذف: ' + (e.message || ''), 'error');
+        }
+        loadOfflineList();
+      });
+      offlineBox.append(el('div', { class: 'activity-item' },
+        el('span', { class: 'chip chip-ready' }, icon('download')),
+        el('div', { class: 'activity-info' },
+          el('div', { class: 'activity-title' }, `${it.manga_title || 'مانغا'} — الفصل ${it.number}${it.title ? `: ${it.title}` : ''}`),
+          el('div', { class: 'activity-msg' }, `${it.pages_count || 0} صفحة · ${fmtBytes(it.bytes || 0)}${it.saved_at ? ` · حُفظ ${fmtDate(it.saved_at)}` : ''}`)
+        ),
+        el('a', { class: 'btn btn-ghost btn-sm', href: `#/read/${it.id}`, onclick: closeModal, title: 'فتح الفصل' }, icon('book')),
+        del
+      ));
+    }
+  };
+  loadOfflineList();
+
+  // ---- server & privacy ----
+  const serverInfo = el('div', { class: 'storage-box' },
+    el('div', { class: 'storage-row' }, el('span', {}, 'قاعدة البيانات'), el('strong', {}, s.storage_backend === 'postgres' ? 'PostgreSQL (دائمة)' : 'SQLite (محلية)')),
+    el('div', { class: 'storage-row' }, el('span', {}, 'حفظ الأغلفة والصفحات داخل قاعدة البيانات'), el('strong', {}, s.blob_persistence ? 'مفعّل' : 'غير مفعّل')),
+    el('div', { class: 'storage-row' }, el('span', {}, 'المزامنة المجدولة على الخادم'), el('strong', {}, s.cron_configured ? 'مفعّلة' : 'غير مفعّلة')),
+    el('div', { class: 'storage-row' }, el('span', {}, 'رمز حماية الوصول (PIN)'), el('strong', {}, s.pin_required ? 'مفعّل — مطلوب عند الدخول' : 'غير مفعّل'))
+  );
+  const linksRow = el('div', { class: 'inline-row wrap', style: { marginTop: '10px' } },
+    el('a', { class: 'btn btn-ghost btn-sm', href: (window.HIBR_API_BASE || '') + '/privacy', target: '_blank', rel: 'noopener' }, icon('external'), 'سياسة الخصوصية'),
+    el('a', { class: 'btn btn-ghost btn-sm', href: 'https://github.com/djarou650-pixel/hibr', target: '_blank', rel: 'noopener' }, icon('external'), 'الكود المصدري على GitHub')
+  );
+
   // ---- activity ----
-  const activityBox = el('div', { class: 'activity-list' }, el('span', { class: 'setting-help' }, 'ط¬ط§ط±ظچ ط§ظ„طھط­ظ…ظٹظ„â€¦'));
+  const activityBox = el('div', { class: 'activity-list' }, el('span', { class: 'setting-help' }, 'جارٍ التحميل…'));
   (async () => {
     try {
       const d = await api('/activity');
       const items = d.items || [];
       if (!items.length) {
-        activityBox.replaceChildren(el('span', { class: 'setting-help' }, 'ظ„ط§ ظٹظˆط¬ط¯ ظ†ط´ط§ط· طھط±ط¬ظ…ط© ط¨ط¹ط¯.'));
+        activityBox.replaceChildren(el('span', { class: 'setting-help' }, 'لا يوجد نشاط ترجمة بعد.'));
         return;
       }
       activityBox.replaceChildren();
@@ -2411,7 +3113,7 @@ function renderSettingsModal(s) {
         activityBox.append(el('div', { class: 'activity-item' },
           el('span', { class: 'chip ' + (statusClass[it.status] || 'chip-soft') }, label),
           el('div', { class: 'activity-info' },
-            el('div', { class: 'activity-title' }, `${it.manga_title || 'ظ…ط§ظ†ط؛ط§'} â€” ط§ظ„ظپطµظ„ ${it.number ?? 'طں'}`),
+            el('div', { class: 'activity-title' }, `${it.manga_title || 'مانغا'} — الفصل ${it.number ?? '؟'}`),
             el('div', { class: 'activity-msg' + (it.error ? ' is-error' : '') }, it.error || it.message || ''),
           ),
           el('span', { class: 'activity-time', dir: 'ltr' }, fmtDate(it.finished_at || it.created_at))
@@ -2422,51 +3124,59 @@ function renderSettingsModal(s) {
     }
   })();
 
-  const saveBtn = el('button', { class: 'btn btn-primary', type: 'button' }, icon('check'), 'ط­ظپط¸ ط§ظ„ط¥ط¹ط¯ط§ط¯ط§طھ');
+  const saveBtn = el('button', { class: 'btn btn-primary', type: 'button' }, icon('check'), 'حفظ الإعدادات');
 
   const modal = el('div', { class: 'modal modal-wide', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'settings-title' },
     el('div', { class: 'modal-head' },
       el('div', {},
-        el('h2', { class: 'modal-title', id: 'settings-title' }, 'ط§ظ„ط¥ط¹ط¯ط§ط¯ط§طھ'),
-        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'طھط­ظƒظ‘ظ… ظپظٹ ظ…طھط§ط¨ط¹ط© ط§ظ„ظپطµظˆظ„ ظˆطھط±ط¬ظ…طھظ‡ط§ ظˆط´ظƒظ„ ط§ظ„ظ†طµظˆطµ ظˆظ†ط³ط® ط§ظ„ط§ط­طھظٹط§ط·.')
+        el('h2', { class: 'modal-title', id: 'settings-title' }, 'الإعدادات'),
+        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'تحكّم في متابعة الفصول وترجمتها وشكل النصوص ونسخ الاحتياط.')
       ),
-      el('button', { class: 'modal-close', type: 'button', 'aria-label': 'ط¥ط؛ظ„ط§ظ‚', onclick: closeModal }, icon('x'))
+      el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
     ),
-    settingsSection('ط§ظ„ظ…طھط§ط¨ط¹ط© ظˆط§ظ„طھط±ط¬ظ…ط©',
-      settingRow('طھط±ط¬ظ…ط© ط§ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط© طھظ„ظ‚ط§ط¦ظٹظ‹ط§', 'ظٹط³ط±ظٹ ظ‡ط°ط§ ط§ظ„ط®ظٹط§ط± ط¹ظ„ظ‰ ط§ظ„ظ…ط§ظ†ط؛ط§ ط§ظ„طھظٹ طھط¶ظٹظپظ‡ط§ ظ„ط§ط­ظ‚ظ‹ط§. ظ„ظƒظ„ ظ…ط§ظ†ط؛ط§ ظ…ظپطھط§ط­ظ‡ط§ ط§ظ„ط®ط§طµ ظپظٹ طµظپط­طھظ‡ط§.',
+    settingsSection('المتابعة والترجمة',
+      settingRow('ترجمة الفصول الجديدة تلقائيًا', 'يسري هذا الخيار على المانغا التي تضيفها لاحقًا. لكل مانغا مفتاحها الخاص في صفحتها.',
         el('label', { class: 'switch' }, auto, el('span', { class: 'switch-track' }))),
-      settingRow('ظپط§طµظ„ ظپط­طµ ط§ظ„ظ…طµط¯ط±', 'ظƒظ… ط¯ظ‚ظٹظ‚ط© ظ†ظ†طھط¸ط± ط¨ظٹظ† ظƒظ„ ظپط­طµ ظˆط¢ط®ط± ظ„ط§ظƒطھط´ط§ظپ ط§ظ„ظپطµظˆظ„ ط§ظ„ط¬ط¯ظٹط¯ط© (ط§ظ„ط­ط¯ ط§ظ„ط£ط¯ظ†ظ‰ ط¯ظ‚ظٹظ‚طھط§ظ†).',
+      settingRow('فاصل فحص المصدر', 'كم دقيقة ننتظر بين كل فحص وآخر لاكتشاف الفصول الجديدة (الحد الأدنى دقيقتان).',
         el('div', { class: 'field' }, poll)),
-      settingRow('ظ…ط²ظˆظ‘ط¯ ط§ظ„طھط±ط¬ظ…ط©', 'ط¥ظ† ظپط´ظ„ ط§ظ„ظ…ط²ظˆظ‘ط¯ ط§ظ„ط£ط³ط§ط³ظٹ ظ†ظ†طھظ‚ظ„ طھظ„ظ‚ط§ط¦ظٹظ‹ط§ ط¥ظ„ظ‰ ط§ظ„ط¨ط¯ظٹظ„. طھظڈط±ط³ظ„ ظ†طµظˆطµ ط§ظ„ط­ظˆط§ط± ظپظ‚ط· ط¥ظ„ظ‰ ط®ط¯ظ…ط© ط§ظ„طھط±ط¬ظ…ط©.',
+      settingRow('مزوّد الترجمة', 'إن فشل المزوّد الأساسي ننتقل تلقائيًا إلى البديل. تُرسل نصوص الحوار فقط إلى خدمة الترجمة.',
         el('div', { class: 'field' }, provider)),
       llmBox
     ),
-    settingsSection('ط´ظƒظ„ ط§ظ„ظ†طµظˆطµ ط§ظ„ط¹ط±ط¨ظٹط© ظپظٹ ط§ظ„طµظپط­ط§طھ',
-      settingRow('ط®ط· ط§ظ„طھط±ط¬ظ…ط©', 'ظٹظڈط·ط¨ظژظ‘ظ‚ ط¹ظ„ظ‰ ط§ظ„ظپطµظˆظ„ ط§ظ„ظ…طھط±ط¬ظ…ط© ظ„ط§ط­ظ‚ظ‹ط§طŒ ظˆظٹظ…ظƒظ† ط¥ط¹ط§ط¯ط© ط±ط³ظ… ط§ظ„ظپطµظˆظ„ ط§ظ„ظ‚ط¯ظٹظ…ط© ظ…ظ† ط²ط± آ«ط¥ط¹ط§ط¯ط© ط±ط³ظ… ط§ظ„ظ…طھط±ط¬ظ…آ» ظپظٹ طµظپط­ط© ط§ظ„ظ…ط§ظ†ط؛ط§.',
+    settingsSection('شكل النصوص العربية في الصفحات',
+      settingRow('خط الترجمة', 'يُطبَّق على الفصول المترجمة لاحقًا، ويمكن إعادة رسم الفصول القديمة من زر «إعادة رسم المترجم» في صفحة المانغا.',
         el('div', { class: 'field' }, fontSelect)),
-      settingRow('ط­ط¬ظ… ط§ظ„ظ†طµ', 'طھظƒط¨ظٹط± ط£ظˆ طھطµط؛ظٹط± ط§ظ„ظ†طµ ط¯ط§ط®ظ„ ط§ظ„ظپظ‚ط§ط¹ط§طھ ظ†ط³ط¨ط©ظ‹ ط¥ظ„ظ‰ ط­ط¬ظ… ط§ظ„ظ†طµ ط§ظ„ط£طµظ„ظٹ.',
+      settingRow('حجم النص', 'تكبير أو تصغير النص داخل الفقاعات نسبةً إلى حجم النص الأصلي.',
         el('div', { class: 'inline-row' }, scale, scaleOut)),
-      settingRow('ط£طµط؛ط± ط­ط¬ظ… ط®ط· ظ…ط³ظ…ظˆط­', 'ط¥ظ† ظ„ظ… ظٹطھظ‘ط³ط¹ ط§ظ„ظ†طµ ط¯ط§ط®ظ„ ط§ظ„ظپظ‚ط§ط¹ط© ط¯ظˆظ† ط§ظ„ظ†ط²ظˆظ„ ط¹ظ† ظ‡ط°ط§ ط§ظ„ط­ط¬ظ… طھظڈطھط±ظƒ ط§ظ„ظپظ‚ط§ط¹ط© ط§ظ„ط£طµظ„ظٹط© ظƒظ…ط§ ظ‡ظٹ ط¨ط¯ظ„ ط·ظ…ط³ ط§ظ„ط±ط³ظ….',
+      settingRow('أصغر حجم خط مسموح', 'إن لم يتّسع النص داخل الفقاعة دون النزول عن هذا الحجم تُترك الفقاعة الأصلية كما هي بدل طمس الرسم.',
         el('div', { class: 'field' }, minFont)),
-      settingRow('ط§ظ„ظƒطھط§ط¨ط© ظپظˆظ‚ ط§ظ„ط±ط³ظ…', 'طھظڈظ…ط³ط­ ط§ظ„ط­ط±ظˆظپ ط§ظ„ط£طµظ„ظٹط© ظ…ظ† ط§ظ„ظپظ‚ط§ط¹ط§طھ ظˆط§ظ„ظ…ط³ط§ط­ط§طھ ط§ظ„ط³ط§ط¯ط© ظˆطھظڈظƒطھط¨ ط§ظ„ط¹ط±ط¨ظٹط© ظ…ظƒط§ظ†ظ‡ط§ ظ…ط¨ط§ط´ط±ط© ط¨ظ„ط§ ظ…ط±ط¨ط¹ط§طھ. ط§ظ„ط´ط¹ط§ط±ط§طھ ظˆط§ظ„ط¹ظ†ط§ظˆظٹظ† ط§ظ„ظپظ†ظٹط© ظˆط­ظ‚ظˆظ‚ ظپط±ظ‚ ط§ظ„طھط±ط¬ظ…ط© طھظڈطھط±ظƒ ظƒظ…ط§ ظ‡ظٹطŒ ظˆظ„ط§ طھظڈط±ط³ظ… ظپظˆظ‚ ط±ط³ظ… ظ…ط²ط¯ط­ظ….',
-        el('div', { class: 'field' }, el('span', { class: 'chip chip-soft' }, 'ظ…ط³ط­ ط§ظ„ظ†طµ ط§ظ„ط£طµظ„ظٹ ط«ظ… ظƒطھط§ط¨ط© ط§ظ„ط¹ط±ط¨ظٹط©')))
+      settingRow('الكتابة فوق الرسم', 'تُمسح الحروف الأصلية من الفقاعات والمساحات السادة وتُكتب العربية مكانها مباشرة بلا مربعات. الشعارات والعناوين الفنية وحقوق فرق الترجمة تُترك كما هي، ولا تُرسم فوق رسم مزدحم.',
+        el('div', { class: 'field' }, el('span', { class: 'chip chip-soft' }, 'مسح النص الأصلي ثم كتابة العربية')))
     ),
-    settingsSection('ط§ظ„ط¥ط´ط¹ط§ط±ط§طھ ظˆط§ظ„طھط´ط؛ظٹظ„',
-      settingRow('ط¥ط´ط¹ط§ط±ط§طھ ط§ظ„ظ…طھطµظپط­', 'ظ†ظڈظ†ط¨ظ‘ظ‡ظƒ ط¹ظ†ط¯ ظ†ط²ظˆظ„ ظپطµظˆظ„ ط¬ط¯ظٹط¯ط© ط£ظˆ ط§ظƒطھظ…ط§ظ„ طھط±ط¬ظ…ط© ظپطµظ„ ظˆط£ظ†طھ ط¹ظ„ظ‰ طµظپط­ط© ط§ظ„ظ…ظƒطھط¨ط©.', notifBox),
-      settingRow('ط§ظ„طھط´ط؛ظٹظ„ ط§ظ„طھظ„ظ‚ط§ط¦ظٹ ظ…ط¹ ظˆظٹظ†ط¯ظˆط²', 'ظٹط´ط؛ظ‘ظ„ ط­ظگط¨ظ’ط± ظپظٹ ط§ظ„ط®ظ„ظپظٹط© ظپظˆط± طھط³ط¬ظٹظ„ ط§ظ„ط¯ط®ظˆظ„ ط¯ظˆظ† ظپطھط­ ظ†ط§ظپط°ط©.', autoStartBox)
+    settingsSection('الإشعارات والتشغيل',
+      settingRow('إشعارات الجهاز', 'نُنبّهك عند نزول فصول جديدة أو اكتمال ترجمة أو فشلها. في تطبيق أندرويد تصل كإشعارات النظام، وفي المتصفح تظهر أثناء فتح التطبيق. جرّب الإشعارات من جرس الإشعارات أعلى الصفحة.', notifBox),
+      settingRow('التشغيل التلقائي مع ويندوز', 'يشغّل حِبْر في الخلفية فور تسجيل الدخول دون فتح نافذة.', autoStartBox)
     ),
-    settingsSection('ط§ظ„ظ…ط³ط§ط­ط© ظˆط§ظ„طھط®ط²ظٹظ†',
-      settingRow('ط§ظ„ظ…ط³ط§ط­ط© ط§ظ„ظ…ط³طھط®ط¯ظ…ط©', 'ط§ظ„طµظپط­ط§طھ ط§ظ„ط¹ط±ط¨ظٹط© ظˆط§ظ„ط£طµظ„ظٹط© طھظڈط­ظپط¸ ط¯ط§ط®ظ„ ظ…ط¬ظ„ط¯ data. ط­ط°ظپ ط§ظ„طµظپط­ط§طھ ط§ظ„ط£طµظ„ظٹط© ط§ظ„ظ‚ط¯ظٹظ…ط© ظ„ط§ ظٹط¤ط«ط± ط¹ظ„ظ‰ ط§ظ„ظ‚ط±ط§ط،ط© ط¨ط§ظ„ط¹ط±ط¨ظٹط©.',
+    settingsSection('القراءة دون اتصال على هذا الجهاز',
+      settingRow('الفصول المحفوظة محليًا', 'تُحفظ صفحات الفصل داخل جهازك (IndexedDB) وتُستخدم تلقائيًا في القارئ حتى لو انقطع الاتصال بالخادم أو بالإنترنت.', el('span', { class: 'chip chip-soft' }, 'حفظ محلي')),
+      offlineBox
+    ),
+    settingsSection('المساحة والتخزين',
+      settingRow('المساحة المستخدمة', 'الصفحات العربية والأصلية تُحفظ داخل مجلد data. حذف الصفحات الأصلية القديمة لا يؤثر على القراءة بالعربية.',
         el('div', { class: 'inline-row wrap' }, keepSelect, cleanupBtn)),
       storageBox
     ),
-    settingsSection('ط§ظ„ظ†ط³ط® ط§ظ„ط§ط­طھظٹط§ط·ظٹ ظˆط§ظ„ط§ط³طھط¹ط§ط¯ط©',
-      settingRow('ظ†ط³ط®ط© ظƒط§ظ…ظ„ط© ظ…ظ† ط§ظ„ظ…ظƒطھط¨ط©', 'ظ…ظ„ظپ ZIP ظˆط§ط­ط¯ ظٹط­طھظˆظٹ ظ‚ط§ط¹ط¯ط© ط§ظ„ط¨ظٹط§ظ†ط§طھ (ط§ظ„ظ…ظƒطھط¨ط©طŒ ط§ظ„طھظ‚ط¯ظ‘ظ…طŒ ط§ظ„ظ‚ط§ظ…ظˆط³طŒ ط§ظ„ط¥ط¹ط¯ط§ط¯ط§طھ) ظˆظƒظ„ ط§ظ„ط£ط؛ظ„ظپط©. طµظپط­ط§طھ ط§ظ„ظپطµظˆظ„ ظ„ط§ طھظڈط¶ظ…ظژظ‘ظ†.',
+    settingsSection('النسخ الاحتياطي والاستعادة',
+      settingRow('نسخة كاملة من المكتبة', 'ملف ZIP واحد يحتوي قاعدة البيانات (المكتبة، التقدّم، القاموس، الإعدادات) وكل الأغلفة. صفحات الفصول لا تُضمَّن.',
         backupBox)
     ),
-    settingsSection('ط³ط¬ظ„ ط§ظ„ظ†ط´ط§ط·', activityBox),
+    settingsSection('سجل النشاط', activityBox),
+    settingsSection('الخادم والخصوصية',
+      settingRow('معلومات الخادم', 'عند تشغيل حِبْر على استضافة مثل Render نحتاج قاعدة PostgreSQL دائمة (HIBR_DATABASE_URL) ومزامنة مجدولة (HIBR_CRON_TOKEN) كي لا تضيع المكتبة عند إعادة التشغيل.', serverInfo),
+      linksRow
+    ),
     el('div', { class: 'modal-foot' },
-      el('span', { class: 'modal-note' }, 'ظƒظ„ ط´ظٹط، ظٹط¹ظ…ظ„ ظ…ط­ظ„ظٹظ‹ط§ ط¹ظ„ظ‰ ط¬ظ‡ط§ط²ظƒ: ط§ظ„طµظˆط± ظˆط§ظ„طھط±ط¬ظ…ط§طھ ظˆظ‚ط§ط¹ط¯ط© ط§ظ„ط¨ظٹط§ظ†ط§طھ ظپظٹ ظ…ط¬ظ„ط¯ data ط¯ط§ط®ظ„ ط§ظ„ظ…ط´ط±ظˆط¹.'),
+      el('span', { class: 'modal-note' }, 'بيانات المكتبة على الخادم الذي تستخدمه: محليًا داخل مجلد data، وعند الاستضافة في قاعدة البيانات التي تضبطها. راجع سياسة الخصوصية للمزيد.'),
       saveBtn
     )
   );
@@ -2474,17 +3184,17 @@ function renderSettingsModal(s) {
   saveBtn.addEventListener('click', async () => {
     const minutes = Number(poll.value);
     if (!Number.isFinite(minutes) || minutes < 2) {
-      toast('ظپط§طµظ„ ط§ظ„ظپط­طµ ظٹط¬ط¨ ط£ظ† ظٹظƒظˆظ† ط¯ظ‚ظٹظ‚طھظٹظ† ط¹ظ„ظ‰ ط§ظ„ط£ظ‚ظ„.', 'error');
+      toast('فاصل الفحص يجب أن يكون دقيقتين على الأقل.', 'error');
       poll.focus();
       return;
     }
     if (provider.value === 'llm' && (!llmBase.value.trim() || !llmModel.value.trim())) {
-      toast('ظ„طھط´ط؛ظٹظ„ ظ…ط²ظˆظ‘ط¯ ط§ظ„ط°ظƒط§ط، ط§ظ„ط§طµط·ظ†ط§ط¹ظٹ ط£ط¯ط®ظ„ ط¹ظ†ظˆط§ظ† ط§ظ„ط®ط¯ظ…ط© ظˆط§ط³ظ… ط§ظ„ظ†ظ…ظˆط°ط¬.', 'error');
+      toast('لتشغيل مزوّد الذكاء الاصطناعي أدخل عنوان الخدمة واسم النموذج.', 'error');
       (llmBase.value.trim() ? llmModel : llmBase).focus();
       return;
     }
     saveBtn.disabled = true;
-    saveBtn.replaceChildren(icon('sync', 'spin'), 'ط¬ط§ط±ظچ ط§ظ„ط­ظپط¸â€¦');
+    saveBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ الحفظ…');
     try {
       const payload = {
         auto_translate_new: auto.checked,
@@ -2499,12 +3209,12 @@ function renderSettingsModal(s) {
       if (llmKey.value.trim()) payload.llm_api_key = llmKey.value.trim();
       const updated = await api('/settings', { method: 'PUT', body: payload });
       state.settings = updated;
-      toast('ط­ظڈظپط¸طھ ط§ظ„ط¥ط¹ط¯ط§ط¯ط§طھ.', 'success');
+      toast('حُفظت الإعدادات.', 'success');
       closeModal();
     } catch (e) {
       toast(e.message, 'error');
       saveBtn.disabled = false;
-      saveBtn.replaceChildren(icon('check'), 'ط­ظپط¸ ط§ظ„ط¥ط¹ط¯ط§ط¯ط§طھ');
+      saveBtn.replaceChildren(icon('check'), 'حفظ الإعدادات');
     }
   });
 
@@ -2517,6 +3227,16 @@ function renderSettingsModal(s) {
    -------------------------------------------------------------------------- */
 
 document.getElementById('nav-settings').addEventListener('click', openSettings);
+document.getElementById('nav-notifications')?.addEventListener('click', openNotifications);
+
+// ---- notifications polling (server-side events + native/browser push) ----
+setInterval(() => {
+  if (document.visibilityState === 'visible') pollNotifications();
+}, 20000);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') pollNotifications();
+});
+pollNotifications();
 document.getElementById('nav-library').addEventListener('click', () => {
   // Returning to "library" via nav resets any active search.
   if (state.search.results !== null || state.search.loading || state.search.error) {
@@ -2533,7 +3253,7 @@ document.getElementById('nav-library').addEventListener('click', () => {
 window.addEventListener('hashchange', onRouteChange);
 
 // ---- PWA: service worker + install prompt ----
-if ('serviceWorker' in navigator) {
+if ('serviceWorker' in navigator && !window.HIBR_NO_SW) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => { /* offline shell is optional */ });
   });
@@ -2552,7 +3272,7 @@ document.getElementById('nav-install')?.addEventListener('click', async () => {
 });
 window.addEventListener('appinstalled', () => {
   document.getElementById('nav-install')?.classList.add('hidden');
-  toast('ط«ظڈط¨ظ‘طھ ط­ظگط¨ظ’ط± ظƒطھط·ط¨ظٹظ‚ ط¹ظ„ظ‰ ط¬ظ‡ط§ط²ظƒ.', 'success');
+  toast('ثُبّت حِبْر كتطبيق على جهازك.', 'success');
 });
 
 state.route = parseRoute();
