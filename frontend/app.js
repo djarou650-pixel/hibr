@@ -1832,7 +1832,11 @@ async function loadHome() {
 function renderHomeSection(title, items, opts = {}) {
   if (!items || !items.length) return null;
   const row = el('div', { class: 'home-row' });
-  items.forEach((item, idx) => {
+  // Render 18 cards first (36+36 covers was heavy on phones); the rest
+  // are already in the payload, one tap away, no extra request.
+  const INITIAL = 18;
+  const renderCards = (list, offset) => list.forEach((item, i) => {
+    const idx = offset + i;
     const card = el('article', { class: 'manga-card home-card' });
     const cover = el('div', { class: 'cover-wrap' }, coverNode(item));
     if (opts.rank) cover.append(el('span', { class: 'rank-badge' }, String(idx + 1)));
@@ -1852,7 +1856,8 @@ function renderHomeSection(title, items, opts = {}) {
     });
     row.append(card);
   });
-  return el('section', { class: 'home-section' },
+  renderCards(items.slice(0, INITIAL), 0);
+  const section = el('section', { class: 'home-section' },
     el('div', { class: 'section-head' },
       el('h2', { class: 'section-title' }, title,
         el('span', { class: 'section-count' }, `${items.length}`)),
@@ -1860,8 +1865,15 @@ function renderHomeSection(title, items, opts = {}) {
         ? el('a', { class: 'btn btn-ghost btn-sm', href: opts.link.href }, opts.link.label, icon('chevron-left'))
         : (opts.note ? el('span', { class: 'chip chip-soft' }, opts.note) : null)),
     row);
+  if (items.length > INITIAL) {
+    const more = el('button', {
+      class: 'btn btn-ghost btn-sm', type: 'button',
+      onclick: () => { renderCards(items.slice(INITIAL), INITIAL); more.remove(); },
+    }, `عرض المزيد (${items.length - INITIAL})`);
+    section.append(more);
+  }
+  return section;
 }
-
 function renderHomeSections() {
   const wrap = el('div', {});
   const home = state.home;

@@ -131,7 +131,9 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)  # page 1 + repeated page 2 -> stop
 
     def test_browse_partial_on_later_page_failure(self):
+        calls = []
         def fake_get(url, **kw):
+            calls.append(url)
             if "/page/2/" in url:
                 raise asq.AsqError("boom")
             return FakeResponse(listing_html(1))
@@ -139,7 +141,12 @@ class CatalogTests(unittest.TestCase):
         with mock.patch.object(asq, "_get", side_effect=fake_get), \
                 mock.patch.object(asq.time, "sleep", return_value=None):
             items = asq.browse_ordered("views", limit=84)
+            again = asq.browse_ordered("views", limit=84)
         self.assertEqual(len(items), 21)  # partial, not an error
+        self.assertEqual(len(again), 21)
+        # Partial result is memory-cached briefly: no re-scrape per request
+        # (this repeat fetch was why live home stayed ~5s).
+        self.assertEqual(len(calls), 2)
 
     def test_genre_browse_url_and_tagging(self):
         urls = []

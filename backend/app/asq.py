@@ -7,6 +7,7 @@ the site or publishers, and can be pointed elsewhere with HIBR_ASQ_BASE_URL.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import html
 import json
@@ -80,7 +81,15 @@ STALE_MEM_TTL = 120
 _PERSISTENT_MAX_ROWS = 2000
 
 STALE_MESSAGE = "المصدر غير متاح مؤقتًا — نعرض نسخة محفوظة"
+REFRESH_MESSAGE = "نعرض نسخة محفوظة ويجري تحديثها في الخلفية"
 SOURCE_DOWN_MESSAGE = "المصدر غير متاح مؤقتًا، حاول مرة أخرى بعد قليل"
+# Listing kinds use stale-while-revalidate: a user request must never wait
+# on the source when a saved listing (or any catalog rows) already exists.
+# The refresh runs on ONE background thread, so home/discover/warming can
+# never saturate the single free-tier CPU or hammer the source in parallel.
+_SWR_KINDS = {"home", "genre"}
+_SWR_MEM_TTL = 60  # serve the saved copy from memory while refresh runs
+_PARTIAL_MEM_TTL = 120  # partial/fallback listings: memory only, never DB
 
 
 class AsqError(RuntimeError):
@@ -90,27 +99,63 @@ class AsqError(RuntimeError):
 # --- lightweight in-memory cache + one pooled HTTP client -------------------
 # Chapter lists / page URLs / covers change rarely; caching them is what makes
 # opening a chapter feel instant instead of re-scraping the site every time.
-# Entry: (expires_at_epoch, value, stale, cached_at_iso)
-_cache: dict[str, tuple[float, object, bool, str | None]] = {}
+# Entry: (expires_at_epoch, value, stale, cached_at_iso, refreshing)
+_cache: dict[str, tuple[float, object, bool, str | None, bool]] = {}
 _cache_lock = threading.Lock()
+_refresh_lock = threading.Lock()
+_refreshing: set[str] = set()
+_refresh_cooldown: dict[str, float] = {}
+_refresh_executor: ThreadPoolExecutor | None = None
+_force_refresh: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "hibr_asq_force_refresh", default=False)
 _shared_client: httpx.Client | None = None
 _shared_lock = threading.Lock()
 
 
 def _cache_get(key: str):
-    """Return (value, stale, cached_at) for a live in-memory entry, else None."""
+    """Return (value, stale, cached_at, refreshing) for a live entry."""
     with _cache_lock:
         hit = _cache.get(key)
         if hit and time.time() < hit[0]:
-            return hit[1], hit[2], hit[3]
+            return hit[1], hit[2], hit[3], hit[4]
     return None
 
 
-def _cache_put(key: str, value, ttl: float, *, stale: bool = False, cached_at: str | None = None) -> None:
+def _cache_put(key: str, value, ttl: float, *, stale: bool = False,
+               cached_at: str | None = None, refreshing: bool = False) -> None:
     with _cache_lock:
         if len(_cache) > 512:
             _cache.clear()
-        _cache[key] = (time.time() + ttl, value, stale, cached_at)
+        _cache[key] = (time.time() + ttl, value, stale, cached_at, refreshing)
+
+
+def _cache_mark_failed(key: str) -> None:
+    """Refresh failed: keep serving the saved copy, now honestly stale."""
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit:
+            _cache[key] = (time.time() + STALE_MEM_TTL, hit[1], True, hit[3], False)
+
+
+@contextlib.contextmanager
+def force_source_refresh():
+    """Blocking fetch even for SWR listings (catalog warming/admin only)."""
+    token = _force_refresh.set(True)
+    try:
+        yield
+    finally:
+        _force_refresh.reset(token)
+
+
+def wait_for_refreshes(timeout: float = 10.0) -> bool:
+    """Wait until no background listing refresh is running (tests/admin)."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with _refresh_lock:
+            if not _refreshing:
+                return True
+        time.sleep(0.02)
+    return False
 
 
 def clear_memory_cache() -> None:
@@ -122,6 +167,8 @@ def clear_memory_cache() -> None:
 def clear_cache() -> None:
     """Drop both cache layers (in-memory + persistent DB copy)."""
     clear_memory_cache()
+    with _refresh_lock:
+        _refresh_cooldown.clear()
     _persistent_clear()
 
 
@@ -219,23 +266,104 @@ def _copy_payload(payload):
     return payload
 
 
-def _cached_fetch(kind: str, key: str, mem_ttl: float, persist_ttl: float, fetch):
-    """Serve ``fetch()`` through memory -> persistent -> live, stale-if-error.
+def _catalog_has_rows() -> bool:
+    """Any known asq work in DB? Then listings may refresh in background
+    and the handler falls back to catalog rows instead of blocking."""
+    try:
+        from sqlalchemy import or_, select
 
-    ``fetch`` returns the payload, or ``(payload, cacheable)`` when a result
-    must not be stored (e.g. a fallback listing). Returns ``(payload, meta)``
-    where meta = {kind, key, cached, stale, message, cached_at}.
-    Raises AsqError with a clear Arabic message when the source fails and
-    no cached copy exists at any age.
+        from . import models
+        from .database import session_scope
+
+        with session_scope() as s:
+            return s.scalar(
+                select(models.Manga.id)
+                .where(or_(models.Manga.source == "asq",
+                           models.Manga.id.like(PREFIX + "%")))
+                .limit(1)) is not None
+    except Exception:  # noqa: BLE001
+        logger.warning("catalog presence check failed", exc_info=True)
+        return False
+
+
+def _run_refresh(kind: str, key: str, mem_ttl: float, fetch) -> None:
+    try:
+        result = fetch()
+        if isinstance(result, tuple):
+            payload, cacheable = result
+        else:
+            payload, cacheable = result, True
+        if payload:
+            # Partial/fallback results live in memory briefly only: they
+            # must not pin the DB cache, but re-fetching them on EVERY
+            # request was exactly why home took ~5s again and again.
+            _cache_put(key, payload, mem_ttl if cacheable else _PARTIAL_MEM_TTL)
+            if cacheable:
+                _persistent_put(kind, key, payload)
+            # Ingest into the catalog here (background thread) so request
+            # handlers never pay Neon write round-trips for a refresh.
+            if isinstance(payload, list):
+                try:
+                    from . import pipeline
+
+                    pipeline.ingest_catalog_items(_copy_payload(payload))
+                except Exception:  # noqa: BLE001
+                    logger.warning("catalog ingest after refresh failed",
+                                   exc_info=True)
+        with _refresh_lock:
+            _refresh_cooldown.pop(key, None)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("background refresh failed for %s: %s", key, exc)
+        with _refresh_lock:
+            _refresh_cooldown[key] = time.time() + STALE_MEM_TTL
+        _cache_mark_failed(key)
+    finally:
+        with _refresh_lock:
+            _refreshing.discard(key)
+
+
+def _schedule_refresh(kind: str, key: str, mem_ttl: float, fetch) -> bool:
+    """Queue one background refresh per key; False while cooling down."""
+    global _refresh_executor
+    with _refresh_lock:
+        if key in _refreshing:
+            return True
+        if _refresh_cooldown.get(key, 0) > time.time():
+            return False
+        _refreshing.add(key)
+        if _refresh_executor is None:
+            _refresh_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="hibr-refresh")
+        executor = _refresh_executor
+    executor.submit(_run_refresh, kind, key, mem_ttl, fetch)
+    return True
+
+
+def _cached_fetch(kind: str, key: str, mem_ttl: float, persist_ttl: float, fetch):
+    """Serve ``fetch()`` through memory -> persistent -> live.
+
+    Listing kinds (home/genre) are stale-while-revalidate: an expired
+    saved copy is returned immediately and refreshed on a single
+    background thread; with no saved copy but catalog rows present, an
+    empty list is returned (handlers serve the catalog) while the first
+    listing is fetched in background. Only a truly cold site (no cache,
+    no catalog) or force_source_refresh() blocks on the source.
+    Other kinds keep stale-if-error. ``fetch`` returns the payload, or
+    ``(payload, cacheable)``; uncacheable non-empty results are still
+    held in memory briefly so a partial page failure cannot make every
+    request re-scrape the source.
     """
     meta = {"kind": kind, "key": key, "cached": False, "stale": False,
-            "message": None, "cached_at": None}
+            "refreshing": False, "message": None, "cached_at": None}
+    swr = kind in _SWR_KINDS and not _force_refresh.get()
 
     hit = _cache_get(key)
     if hit is not None:
-        value, stale, cached_at = hit
-        meta.update(cached=True, stale=stale, cached_at=cached_at,
-                    message=STALE_MESSAGE if stale else None)
+        value, stale, cached_at, refreshing = hit
+        meta.update(cached=True, stale=stale, refreshing=refreshing,
+                    cached_at=cached_at,
+                    message=(REFRESH_MESSAGE if refreshing
+                             else STALE_MESSAGE if stale else None))
         _record_meta(meta)
         return _copy_payload(value), meta
 
@@ -243,12 +371,28 @@ def _cached_fetch(kind: str, key: str, mem_ttl: float, persist_ttl: float, fetch
     if persisted is not None:
         payload, fetched_at = persisted
         age = (_utcnow() - fetched_at).total_seconds() if fetched_at else persist_ttl + 1
+        cached_at = fetched_at.isoformat() + "Z" if fetched_at else None
         if age < persist_ttl:
-            cached_at = fetched_at.isoformat() + "Z" if fetched_at else None
             _cache_put(key, payload, mem_ttl, cached_at=cached_at)
             meta.update(cached=True, cached_at=cached_at)
             _record_meta(meta)
             return _copy_payload(payload), meta
+        if swr:
+            refreshing = _schedule_refresh(kind, key, mem_ttl, fetch)
+            _cache_put(key, payload, _SWR_MEM_TTL, stale=True,
+                       cached_at=cached_at, refreshing=refreshing)
+            meta.update(cached=True, stale=True, refreshing=refreshing,
+                        cached_at=cached_at,
+                        message=REFRESH_MESSAGE if refreshing else STALE_MESSAGE)
+            _record_meta(meta)
+            return _copy_payload(payload), meta
+    elif swr and _catalog_has_rows():
+        refreshing = _schedule_refresh(kind, key, mem_ttl, fetch)
+        _cache_put(key, [], _SWR_MEM_TTL, refreshing=refreshing)
+        meta.update(cached=True, refreshing=refreshing,
+                    message=REFRESH_MESSAGE if refreshing else None)
+        _record_meta(meta)
+        return [], meta
 
     try:
         result = fetch()
@@ -271,9 +415,10 @@ def _cached_fetch(kind: str, key: str, mem_ttl: float, persist_ttl: float, fetch
     if cacheable:
         _cache_put(key, payload, mem_ttl)
         _persistent_put(kind, key, payload)
+    elif payload:
+        _cache_put(key, payload, _PARTIAL_MEM_TTL)
     _record_meta(meta)
     return _copy_payload(payload), meta
-
 
 def is_asq_id(value: str | None) -> bool:
     return str(value or "").startswith(PREFIX)

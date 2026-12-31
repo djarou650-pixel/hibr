@@ -16,10 +16,10 @@ class PerformanceTests(unittest.TestCase):
         self.assertLess(len(variants["identity"]), 70000)  # minified
         self.assertLess(len(variants["gzip"]), len(variants["identity"]) // 3)
         with TestClient(app) as client:
-            r = client.get("/app.js?v=16", headers={"Accept-Encoding": "gzip"})
+            r = client.get("/app.js?v=17", headers={"Accept-Encoding": "gzip"})
             self.assertEqual(r.status_code, 200)
             self.assertIn("immutable", r.headers["cache-control"])
-            r2 = client.get("/styles.css?v=16")
+            r2 = client.get("/styles.css?v=17")
             self.assertIn("immutable", r2.headers["cache-control"])
 
     def test_minify_css_keeps_calc_spacing(self):
@@ -43,6 +43,7 @@ class PerformanceTests(unittest.TestCase):
         self.assertEqual(len(data["popular"]), 36)
         self.assertNotIn("description", data["popular"][0])
         self.assertNotIn("cover_remote", data["popular"][0])
+        self.assertEqual(data["popular"][0]["cover_url"], "/api/covers/asq:m0")
         self.assertLess(len(gzip.compress(str(data).encode())), 4000)
 
 

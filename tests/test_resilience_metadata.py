@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -113,6 +114,7 @@ class FakeSource:
 
 
 def reset():
+    asq.wait_for_refreshes(5)
     with session_scope() as s:
         for table in reversed(Base.metadata.sorted_tables):
             s.execute(table.delete())
@@ -195,10 +197,60 @@ class ResilienceMetadataTests(unittest.TestCase):
         data = self.client.get("/api/home").json()
         self.assertTrue(data["stale"])
         self.assertTrue(data["cached"])
+        self.assertTrue(data["refreshing"])  # SWR: served now, refresh bg
+        self.assertEqual(data["message"], asq.REFRESH_MESSAGE)
+        self.assertTrue(asq.wait_for_refreshes(5))
+        asq.clear_memory_cache()
+        data = self.client.get("/api/home").json()
+        self.assertTrue(data["stale"])
+        self.assertFalse(data["refreshing"])  # cooldown after failure
         self.assertEqual(data["message"], asq.STALE_MESSAGE)
         self.assertEqual(data["popular"][0]["id"], "asq:one-piece")
         self.assertEqual(data["latest"][0]["id"], "asq:one-piece")
         self.assertIsNone(data["source_error"])
+
+
+    def test_home_swr_never_waits_on_slow_source(self):
+        data = self.client.get("/api/home").json()
+        self.assertEqual(data["popular"][0]["id"], "asq:one-piece")
+        age_cache(asq.TTL_HOME + 60)
+        asq.clear_memory_cache()
+        self.source.title = "ون بيس المحدث"
+        original_get = self.source.get
+        def slow_get(url, headers=None, timeout=None):
+            time.sleep(1.25)
+            return original_get(url, headers=headers, timeout=timeout)
+        self.source.get = slow_get
+        started = time.perf_counter()
+        data = self.client.get("/api/home").json()
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.8)  # saved copy, not the 1.25s+ source
+        self.assertTrue(data["refreshing"])
+        self.assertEqual(data["popular"][0]["title"], "ون بيس")
+        self.assertTrue(asq.wait_for_refreshes(10))
+        data = self.client.get("/api/home").json()
+        self.assertFalse(data["stale"])
+        self.assertEqual(data["popular"][0]["title"], "ون بيس المحدث")
+
+    def test_home_no_listing_cache_serves_catalog_while_refreshing(self):
+        with session_scope() as s:
+            s.add(models.Manga(id="asq:catalogued", title="Catalogued",
+                               source="asq", catalog_only=True,
+                               cover_remote="https://cdn.example/c.jpg"))
+        original_get = self.source.get
+        def slow_get(url, headers=None, timeout=None):
+            time.sleep(1.25)
+            return original_get(url, headers=headers, timeout=timeout)
+        self.source.get = slow_get
+        started = time.perf_counter()
+        data = self.client.get("/api/home").json()
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.8)
+        self.assertTrue(data["refreshing"])
+        self.assertEqual(data["popular"][0]["id"], "asq:catalogued")
+        self.assertTrue(asq.wait_for_refreshes(10))
+        data = self.client.get("/api/home").json()
+        self.assertEqual(data["popular"][0]["id"], "asq:one-piece")
 
     def test_search_serves_stale_when_source_down(self):
         items, meta = asq.search_with_meta("ون بيس")

@@ -352,9 +352,18 @@ def ingest_catalog_items(items, *, genre: str | None = None,
     cap = CATALOG_MAX_ROWS if max_rows is None else max(0, int(max_rows))
     inserted = updated = skipped = 0
     try:
+        # Dedupe + batch-preload existing rows: one query instead of a
+        # Neon round-trip per card (72 per home refresh before).
+        unique: dict[str, dict] = {}
+        for item in items or []:
+            if isinstance(item, dict) and asq.is_asq_id(str(item.get("id") or "")):
+                unique[str(item["id"])] = item
         with session_scope() as s:
             total = int(s.scalar(select(func.count()).select_from(models.Manga)) or 0)
-            for item in items or []:
+            existing = {m.id: m for m in s.scalars(
+                select(models.Manga).where(models.Manga.id.in_(list(unique))))
+            } if unique else {}
+            for item in unique.values():
                 if not isinstance(item, dict):
                     continue
                 manga_id = str(item.get("id") or "")
@@ -365,7 +374,7 @@ def ingest_catalog_items(items, *, genre: str | None = None,
                 if genre and genre not in tags:
                     tags = [genre, *tags]
                 latest_at = _parse_iso_z(item.get("latest_chapter_at"))
-                manga = s.get(models.Manga, manga_id)
+                manga = existing.get(manga_id)
                 if manga is None:
                     if total >= cap:
                         skipped += 1
@@ -389,6 +398,7 @@ def ingest_catalog_items(items, *, genre: str | None = None,
                         last_new_chapter_at=latest_at,
                     )
                     s.add(manga)
+                    existing[manga_id] = manga
                     total += 1
                     inserted += 1
                     continue
@@ -526,11 +536,14 @@ def catalog_warm_once(*, pages: int | None = None,
         items: list[dict] = []
         error = None
         try:
-            if kind == "genre":
-                items = asq.browse_genre(key, order="views", limit=limit,
-                                         page=start_page)
-            else:
-                items = asq.browse_ordered(key, limit=limit, page=start_page)
+            # Warming is background work: it must really fetch, not take
+            # the stale-while-revalidate shortcut user requests use.
+            with asq.force_source_refresh():
+                if kind == "genre":
+                    items = asq.browse_genre(key, order="views", limit=limit,
+                                             page=start_page)
+                else:
+                    items = asq.browse_ordered(key, limit=limit, page=start_page)
         except Exception as exc:  # noqa: BLE001 - stale cache already tried
             error = str(exc)[:300]
             logger.warning("catalog warm fetch failed (%s %s p%s): %s",
@@ -2025,18 +2038,25 @@ def sync_all() -> dict:
     with session_scope() as s:
         in_library = set(s.scalars(select(models.UserManga.manga_id)))
         records = [(m.id, m.title_ar or m.title or "")
-                   for m in s.scalars(select(models.Manga))
-                   if _manga_source(m) == "asq"
-                   and (not getattr(m, "catalog_only", False) or m.id in in_library)]
+                   for m in s.scalars(
+                       select(models.Manga).where(
+                           models.Manga.source == "asq",
+                           (models.Manga.catalog_only == False)  # noqa: E712
+                           | models.Manga.id.in_(in_library or {""})))
+                   if _manga_source(m) == "asq"]
     added = 0
     upgraded = 0
     queued = 0
     failed = 0
     checked = 0
     errors: list[dict] = []
-    for mid, title in records:
+    for index, (mid, title) in enumerate(records):
         if _stop.is_set():
             break
+        if index and SOURCE_PAGE_DELAY:
+            # Yield the single free CPU / source between works so a poll
+            # never saturates the box while readers are loading pages.
+            time.sleep(min(SOURCE_PAGE_DELAY, 1.0))
         checked += 1
         try:
             res = sync_manga(mid)

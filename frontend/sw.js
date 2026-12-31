@@ -18,7 +18,7 @@
  */
 'use strict';
 
-const CACHE_VERSION = 'v6';
+const CACHE_VERSION = 'v7';
 const PAGES_CACHE = 'hibr-pages-v1';
 const PAGES_CACHE_MAX = 120;
 const SHELL_CACHE = `hibr-shell-${CACHE_VERSION}`;
@@ -27,8 +27,8 @@ const RUNTIME_CACHE = `hibr-runtime-${CACHE_VERSION}`;
 const SHELL_URLS = [
   '/',
   '/index.html',
-  '/app.js?v=16',
-  '/styles.css?v=16',
+  '/app.js?v=17',
+  '/styles.css?v=17',
   '/manifest.webmanifest',
   '/favicon.svg',
   '/icon-192.png',
