@@ -1,6 +1,7 @@
 """FastAPI application for Hibr — light Arabic-only manga library."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import html as _html
 import io
@@ -28,7 +29,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
-from . import asq, auth, blobstore, mailer, models, pipeline
+from . import asq, auth, blobstore, icons, mailer, models, pipeline, push
 from .config import BASE_DIR, COVERS_DIR, DATA_DIR, DB_PATH, DEFAULT_FONT_KEY, available_fonts, ensure_dirs
 from .database import IS_SQLITE, Base, engine, run_migrations, session_scope
 
@@ -48,6 +49,10 @@ async def lifespan(_app: FastAPI):
     run_migrations()
     with session_scope() as _s:
         auth.apply_owner_reset(_s)  # no-op unless owner reset vars are set
+    try:
+        push.ensure_vapid_keys()  # generate once, stored in settings; lazy too
+    except Exception:  # noqa: BLE001 - push must never block startup
+        logger.warning("VAPID key setup failed at startup", exc_info=True)
     pipeline.start_background()
     logger.info("Hibr backend ready (data dir: %s)", pipeline.CHAPTERS_DIR.parent)
     try:
@@ -72,7 +77,8 @@ app.add_middleware(
 
 _PIN_EXEMPT = {"/api/health", "/api/ping", "/api/cron/poll", "/api/auth/register", "/api/auth/login",
                "/api/auth/verify-email", "/api/auth/resend-code",
-               "/api/auth/forgot-password", "/api/auth/reset-password"}
+               "/api/auth/forgot-password", "/api/auth/reset-password",
+               "/api/push/vapid-public-key"}
 
 
 @app.middleware("http")
@@ -154,6 +160,47 @@ def _require_admin(session, request: Request | None) -> models.User:
     if not auth.is_admin(session, user):
         raise HTTPException(status_code=403, detail="هذا الإجراء للمشرف فقط")
     return user
+
+
+def _etag_matches(request: Request | None, etag: str) -> bool:
+    """True when If-None-Match already holds ``etag`` (weak comparison)."""
+    if request is None:
+        return False
+    header = request.headers.get("if-none-match") or ""
+    for candidate in header.split(","):
+        candidate = candidate.strip()
+        if candidate.startswith("W/"):
+            candidate = candidate[2:].strip()
+        if candidate == "*" or candidate == etag:
+            return True
+    return False
+
+
+def _cached_file_response(request: Request | None, path: Path, media_type: str,
+                          cache_control: str):
+    """FileResponse with a cheap ETag (mtime+size) and 304 handling, so
+    covers/pages/avatars revalidate without re-downloading the image."""
+    try:
+        stat = path.stat()
+        etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+    except OSError:
+        etag = None
+    headers = {"Cache-Control": cache_control}
+    if etag:
+        headers["ETag"] = etag
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers=headers)
+    return FileResponse(path, media_type=media_type, headers=headers)
+
+
+def _cached_bytes_response(request: Request | None, content: bytes,
+                           media_type: str, cache_control: str):
+    """Same ETag/304 treatment for in-memory bytes (generated icons)."""
+    etag = f'"{hashlib.sha256(content).hexdigest()[:32]}"'
+    headers = {"Cache-Control": cache_control, "ETag": etag}
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=content, media_type=media_type, headers=headers)
 
 
 def _user_entry(session, user_id: int, manga_id: str) -> models.UserManga | None:
@@ -632,6 +679,20 @@ class ImportBody(BaseModel):
 class NotifyReadBody(BaseModel):
     ids: list[int] = []
     all: bool = False
+
+
+class PushKeysBody(BaseModel):
+    p256dh: str = ""
+    auth: str = ""
+
+
+class PushSubscribeBody(BaseModel):
+    endpoint: str = ""
+    keys: PushKeysBody = PushKeysBody()
+
+
+class PushUnsubscribeBody(BaseModel):
+    endpoint: str = ""
 
 
 class LlmTestBody(BaseModel):
@@ -1943,7 +2004,8 @@ def update_progress(chapter_id: int, body: ProgressBody, request: Request) -> di
 
 
 @app.get("/api/chapters/{chapter_id}/pages/{index}")
-def get_chapter_page(chapter_id: int, index: int, src: str | None = None):
+def get_chapter_page(chapter_id: int, index: int, request: Request,
+                     src: str | None = None):
     try:
         # src=orig forces the untouched page even when an Arabic version exists.
         path, mime, is_ar = pipeline.page_file_for_serving(chapter_id, index, prefer_original=(src == "orig"))
@@ -1952,12 +2014,12 @@ def get_chapter_page(chapter_id: int, index: int, src: str | None = None):
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
     # Arabic pages never change: let the browser/Android WebView cache them.
-    headers = {"Cache-Control": "private, max-age=604800, immutable"}
-    return FileResponse(path, media_type=mime, headers=headers)
+    return _cached_file_response(request, path, mime,
+                                 "private, max-age=604800, immutable")
 
 
 @app.get("/api/covers/{manga_id}")
-def get_cover(manga_id: str):
+def get_cover(manga_id: str, request: Request):
     if not _is_valid_manga_id(manga_id):
         raise HTTPException(status_code=404, detail="not found")
     is_asq = asq.is_asq_id(manga_id)
@@ -2003,7 +2065,8 @@ def get_cover(manga_id: str):
             path = None
     if path is None or not path.exists():
         raise HTTPException(status_code=404, detail="cover not found")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=604800"})
+    return _cached_file_response(request, path, "image/jpeg",
+                                 "public, max-age=604800, immutable")
 
 
 @app.get("/api/settings")
@@ -2294,6 +2357,83 @@ def read_notifications(body: NotifyReadBody, request: Request) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Web Push subscriptions (VAPID keys live in the settings table; see push.py)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/push/vapid-public-key")
+def push_vapid_public_key() -> dict:
+    public_key = push.vapid_public_key()
+    return {"public_key": public_key, "configured": bool(public_key)}
+
+
+@app.post("/api/push/subscribe")
+def push_subscribe(body: PushSubscribeBody, request: Request) -> dict:
+    endpoint = (body.endpoint or "").strip()
+    p256dh = (body.keys.p256dh or "").strip()
+    auth_key = (body.keys.auth or "").strip()
+    with session_scope() as s:
+        user = _require_user(s, request)
+        error = push.validate_subscription(endpoint, p256dh, auth_key)
+        if error:
+            raise HTTPException(status_code=400, detail=error)
+        row = s.scalar(select(models.PushSubscription).where(
+            models.PushSubscription.endpoint == endpoint))
+        if row is None:
+            row = models.PushSubscription(
+                user_id=user.id, endpoint=endpoint,
+                p256dh=p256dh, auth=auth_key)
+            s.add(row)
+        else:
+            # Same device re-subscribing: hand the row to the current
+            # account and refresh its keys.
+            row.user_id = user.id
+            row.p256dh = p256dh
+            row.auth = auth_key
+        row.last_seen_at = models.utcnow()
+        s.flush()
+        count = s.scalar(select(func.count()).select_from(models.PushSubscription)
+                         .where(models.PushSubscription.user_id == user.id)) or 0
+    return {"ok": True, "subscribed": True, "count": int(count)}
+
+
+@app.post("/api/push/unsubscribe")
+def push_unsubscribe(body: PushUnsubscribeBody, request: Request) -> dict:
+    endpoint = (body.endpoint or "").strip()
+    with session_scope() as s:
+        user = _require_user(s, request)
+        if not endpoint:
+            raise HTTPException(status_code=400,
+                                detail="رابط اشتراك الإشعارات غير صالح")
+        row = s.scalar(select(models.PushSubscription).where(
+            models.PushSubscription.endpoint == endpoint,
+            models.PushSubscription.user_id == user.id))
+        removed = row is not None
+        if row is not None:
+            s.delete(row)
+            s.flush()
+        count = s.scalar(select(func.count()).select_from(models.PushSubscription)
+                         .where(models.PushSubscription.user_id == user.id)) or 0
+    return {"ok": True, "subscribed": False, "removed": removed,
+            "count": int(count)}
+
+
+@app.get("/api/push/status")
+def push_status(request: Request, endpoint: str | None = None) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        count = s.scalar(select(func.count()).select_from(models.PushSubscription)
+                         .where(models.PushSubscription.user_id == user.id)) or 0
+        if endpoint:
+            subscribed = s.scalar(
+                select(models.PushSubscription.id).where(
+                    models.PushSubscription.endpoint == endpoint.strip(),
+                    models.PushSubscription.user_id == user.id)) is not None
+        else:
+            subscribed = int(count) > 0
+    return {"subscribed": bool(subscribed), "count": int(count)}
+
+
+# ---------------------------------------------------------------------------
 # Profile, avatar, reading level
 # ---------------------------------------------------------------------------
 
@@ -2442,7 +2582,7 @@ def delete_avatar(request: Request) -> dict:
 
 
 @app.get("/api/users/{user_id}/avatar")
-def get_avatar(user_id: int):
+def get_avatar(user_id: int, request: Request):
     with session_scope() as s:
         user = s.get(models.User, user_id)
         filename = user.avatar_file if user else None
@@ -2455,8 +2595,8 @@ def get_avatar(user_id: int):
         raise HTTPException(status_code=404, detail="لا توجد صورة شخصية")
     mime = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}.get(
         path.suffix.lower(), "application/octet-stream")
-    return FileResponse(path, media_type=mime,
-                        headers={"Cache-Control": "public, max-age=86400"})
+    return _cached_file_response(request, path, mime,
+                                 "public, max-age=86400")
 
 
 # ---------------------------------------------------------------------------
@@ -2808,7 +2948,8 @@ _INFO_NAV = (
 )
 
 
-def _info_page(title: str, heading: str, body: str) -> Response:
+def _info_page(title: str, heading: str, body: str, status_code: int = 200,
+               cache_control: str = "public, max-age=3600") -> Response:
     page = f"""<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
@@ -2837,8 +2978,9 @@ def _info_page(title: str, heading: str, body: str) -> Response:
 </div></footer>
 </body>
 </html>"""
-    return Response(content=page, media_type="text/html; charset=utf-8",
-                    headers={"Cache-Control": "public, max-age=3600"})
+    return Response(content=page, status_code=status_code,
+                    media_type="text/html; charset=utf-8",
+                    headers={"Cache-Control": cache_control})
 
 
 @app.get("/about", include_in_schema=False)
@@ -3071,11 +3213,18 @@ def service_worker():
 @app.get("/icon-512.png", include_in_schema=False)
 def pwa_icon(request: Request):
     name = Path(request.url.path).name
-    path = FRONTEND_DIR / name
-    if name not in ("icon-192.png", "icon-512.png") or not path.exists():
+    sizes = {"icon-192.png": 192, "icon-512.png": 512}
+    if name not in sizes:
         raise HTTPException(status_code=404, detail="not found")
-    return FileResponse(path, media_type="image/png",
-                        headers={"Cache-Control": "public, max-age=86400"})
+    path = FRONTEND_DIR / name
+    if path.exists():
+        return _cached_file_response(request, path, "image/png",
+                                     "public, max-age=86400")
+    # Binary icons may be absent from the repo/deploy: draw the brand mark
+    # in the backend (pure stdlib PNG, cached) instead of 404ing.
+    return _cached_bytes_response(
+        request, icons.generated_icon_png(sizes[name]), "image/png",
+        "public, max-age=604800, immutable")
 
 
 # ---------------------------------------------------------------------------
@@ -3087,5 +3236,22 @@ if FRONTEND_DIR.exists():
 
 
 @app.exception_handler(404)
-async def not_found(_request, exc):  # noqa: ANN001
+async def not_found(request, exc):  # noqa: ANN001
+    # API callers keep the JSON detail; a browser navigation to an unknown
+    # page gets a branded Arabic 404 instead of raw JSON.
+    if (request.method in ("GET", "HEAD")
+            and not request.url.path.startswith("/api/")
+            and "text/html" in (request.headers.get("accept") or "")):
+        return _info_page(
+            "الصفحة غير موجودة", "الصفحة غير موجودة",
+            """
+<div class="card">
+<p style="font-size:44px;font-weight:700;margin:0;color:#c4452d">404</p>
+<p>يبدو أن هذه الصفحة غير موجودة في حِبْر، أو أن الرابط تغيّر.
+لا بأس — مكتبتك وفصولك بانتظارك في الرئيسية.</p>
+<p><a href="/">العودة إلى الرئيسية</a> ·
+<a href="/about">من نحن</a> · <a href="/contact">اتصل بنا</a></p>
+</div>
+""",
+            status_code=404, cache_control="no-cache")
     return JSONResponse(status_code=404, content={"detail": getattr(exc, "detail", "Not found")})

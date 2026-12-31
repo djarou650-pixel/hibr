@@ -304,7 +304,7 @@ function mangaCardGeneric(raw, opts = {}) {
       }
     },
   });
-  const cover = el('div', { class: 'cover-wrap' }, coverNode(item));
+  const cover = el('div', { class: 'cover-wrap' }, coverNode(item, { eager: Boolean(opts.eager) }));
   if (item.in_library) cover.append(el('span', { class: 'badge' }, icon('check'), 'في مكتبتي'));
   if (item.favorite) cover.append(el('span', { class: 'badge badge-fav' }, '★ مفضلة'));
   if (item.new_count > 0) cover.append(el('span', { class: 'badge' }, `+${item.new_count} جديد`));
@@ -529,15 +529,20 @@ function langLabel(code) {
   return LANG_LABEL[code] || (code ? String(code).toUpperCase() : '—');
 }
 
-function coverNode(manga) {
+function coverNode(manga, opts = {}) {
   const title = displayTitle(manga);
   const fallback = () => el('div', { class: 'cover-fallback', 'aria-hidden': 'true' }, firstLetter(manga.title_ar || title));
   const src = manga.cover_url || manga.cover_remote;
   if (!src) return fallback();
+  // width/height reserve the 2:3 box before load (no layout shift);
+  // only the hero/featured cover is eager + high priority, the rest lazy.
   const img = el('img', {
     src,
     alt: `غلاف ${title}`,
-    loading: 'lazy',
+    width: 300,
+    height: 450,
+    loading: opts.eager ? 'eager' : 'lazy',
+    fetchpriority: opts.eager ? 'high' : 'low',
     decoding: 'async',
     onerror: (e) => {
       const imgEl = e.currentTarget;
@@ -582,6 +587,241 @@ function notifyUser(title, body, opts = {}) {
   } catch {
     /* notifications are best-effort */
   }
+}
+
+/* --------------------------------------------------------------------------
+   Web Push opt-in (phone notifications for new chapters)
+   Server contract: GET /api/push/vapid-public-key, POST /api/push/subscribe,
+   POST /api/push/unsubscribe, GET /api/push/status. The service worker
+   (sw.js) shows the notification and routes clicks back into the SPA.
+   -------------------------------------------------------------------------- */
+
+function pushSupported() {
+  return 'serviceWorker' in navigator && 'PushManager' in window
+    && 'Notification' in window && !window.HIBR_NO_SW;
+}
+
+function isIosDevice() {
+  return /iphone|ipad|ipod/i.test(navigator.userAgent || '')
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+function isStandaloneApp() {
+  return Boolean(window.matchMedia
+    && window.matchMedia('(display-mode: standalone)').matches)
+    || window.navigator.standalone === true;
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = window.atob(base64);
+  const output = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) output[i] = raw.charCodeAt(i);
+  return output;
+}
+
+async function getPushRegistration() {
+  let registration = await navigator.serviceWorker.getRegistration();
+  if (!registration
+      && (location.protocol === 'https:'
+        || ['localhost', '127.0.0.1'].includes(location.hostname))) {
+    registration = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+  }
+  if (!registration) throw new Error('تعذّر تجهيز إشعارات الهاتف على هذا المتصفح.');
+  // pushManager.subscribe needs an active worker; ready resolves with it.
+  const ready = await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise((resolve) => setTimeout(() => resolve(registration), 4000)),
+  ]);
+  return ready || registration;
+}
+
+function pushSubscriptionBody(subscription) {
+  const json = subscription && typeof subscription.toJSON === 'function'
+    ? subscription.toJSON() : {};
+  const keys = json.keys || {};
+  return {
+    endpoint: subscription.endpoint,
+    keys: { p256dh: keys.p256dh || '', auth: keys.auth || '' },
+  };
+}
+
+let pushSyncInFlight = null;
+let pushSyncedFor = '';
+
+/** Re-register an existing subscription with the server (login / load). */
+async function syncPushSubscription() {
+  if (!state.user || !pushSupported() || Notification.permission !== 'granted') return;
+  if (pushSyncInFlight) return pushSyncInFlight;
+  pushSyncInFlight = (async () => {
+    try {
+      const registration = await getPushRegistration();
+      const subscription = await registration.pushManager.getSubscription();
+      if (!subscription) return;
+      const marker = `${state.user.username}|${subscription.endpoint}`;
+      if (pushSyncedFor === marker) return;
+      await api('/push/subscribe', {
+        method: 'POST', body: pushSubscriptionBody(subscription),
+      });
+      pushSyncedFor = marker;
+    } catch {
+      /* best effort: the opt-in box shows the real state */
+    }
+  })();
+  try { await pushSyncInFlight; } finally { pushSyncInFlight = null; }
+}
+
+/**
+ * «إشعارات الهاتف عند نزول فصل جديد» box, shared by the notifications
+ * modal and the profile page. States: unsupported (with the iOS install
+ * hint), permission denied, subscribed (button stops it), not subscribed
+ * (button enables it), plus guest / server-not-configured.
+ */
+function buildPushOptIn(opts = {}) {
+  const status = el('p', { class: 'push-optin-status', role: 'status' }, 'جارٍ التحقق من حالة الإشعارات…');
+  const actionBtn = el('button', {
+    class: 'btn btn-primary btn-sm push-optin-btn', type: 'button', disabled: true,
+  }, icon('bell'), 'تفعيل إشعارات الهاتف');
+  const box = el('section', {
+    class: 'push-optin' + (opts.card ? ' profile-card' : ''),
+    'aria-label': 'إشعارات الهاتف عند نزول فصل جديد',
+  },
+    el('div', { class: 'push-optin-head' }, icon('bell'),
+      el('h3', { class: 'push-optin-title' }, 'إشعارات الهاتف عند نزول فصل جديد')),
+    status,
+    el('div', { class: 'push-optin-actions' }, actionBtn));
+  let mode = 'loading';
+  let busy = false;
+  let lastDraw = null;
+
+  const draw = (nextMode, message, buttonLabel, buttonDisabled) => {
+    mode = nextMode;
+    lastDraw = [nextMode, message, buttonLabel, buttonDisabled];
+    status.textContent = message;
+    actionBtn.replaceChildren(icon('bell'), buttonLabel);
+    actionBtn.disabled = Boolean(buttonDisabled) || busy;
+    actionBtn.classList.toggle('btn-primary', nextMode !== 'subscribed');
+    actionBtn.classList.toggle('btn-ghost', nextMode === 'subscribed');
+    box.dataset.state = nextMode;
+  };
+
+  const refresh = async () => {
+    if (!pushSupported()) {
+      draw('unsupported',
+        (window.HibrAndroid && typeof window.HibrAndroid.notify === 'function')
+          ? 'أنت داخل تطبيق حِبْر على أندرويد: تصلك إشعارات الفصول الجديدة من التطبيق نفسه، ولا حاجة لتفعيل إشعارات المتصفح هنا.'
+          : isIosDevice() && !isStandaloneApp()
+          ? 'على آيفون/آيباد: ثبّت حِبْر على الشاشة الرئيسية أولًا (زر المشاركة ← «إضافة إلى الشاشة الرئيسية»)، ثم افتحه من الأيقونة وفعّل الإشعارات من هنا.'
+          : 'متصفحك لا يدعم إشعارات الهاتف. جرّب متصفحًا حديثًا، أو ثبّت حِبْر كتطبيق على جهازك.',
+        'غير مدعوم على هذا الجهاز', true);
+      return;
+    }
+    if (!state.user) {
+      draw('guest',
+        'سجّل الدخول أولًا لتصلك إشعارات الفصول الجديدة لمانغا مكتبتك على هذا الهاتف.',
+        'سجّل الدخول لتفعيل الإشعارات', false);
+      return;
+    }
+    if (Notification.permission === 'denied') {
+      draw('denied',
+        'إشعارات حِبْر محظورة في إعدادات المتصفح. اسمح بها من إعدادات الموقع/الإشعارات ثم عُد إلى هنا.',
+        'الإشعارات محظورة في المتصفح', true);
+      return;
+    }
+    try {
+      const registration = await getPushRegistration();
+      const subscription = await registration.pushManager.getSubscription();
+      if (subscription) {
+        // Make sure the server knows this endpoint (e.g. after rotation).
+        syncPushSubscription();
+        draw('subscribed',
+          'مفعّلة على هذا الجهاز ✓ سيصلك إشعار عند نزول فصل جديد لمانغا تتابعها، حتى وحِبْر مغلق.',
+          'إيقاف إشعارات الهاتف', false);
+      } else {
+        draw('unsubscribed',
+          'فعّلها ليصلك إشعار على هاتفك فور نزول فصل جديد لمانغا في مكتبتك، حتى وحِبْر مغلق.',
+          'تفعيل إشعارات الهاتف', false);
+      }
+    } catch (e) {
+      draw('error', e.message || 'تعذّر التحقق من حالة الإشعارات.', 'إعادة المحاولة', false);
+    }
+  };
+
+  const enable = async () => {
+    if (!requireLogin('سجّل الدخول أولًا لتفعيل إشعارات الهاتف.')) return;
+    const keyInfo = await api('/push/vapid-public-key');
+    if (!keyInfo || !keyInfo.configured || !keyInfo.public_key) {
+      toast('إشعارات الهاتف غير مفعّلة على الخادم بعد. جرّب لاحقًا.', 'error');
+      draw('unconfigured',
+        'إشعارات الهاتف غير مفعّلة على الخادم بعد. سنُعلمك هنا عند تفعيلها.',
+        'غير متاحة حاليًا', true);
+      return;
+    }
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') {
+      toast('لم يُسمح بالإشعارات. فعّلها من إعدادات المتصفح إن غيّرت رأيك.', 'info');
+      await refresh();
+      return;
+    }
+    const registration = await getPushRegistration();
+    let subscription = await registration.pushManager.getSubscription();
+    if (!subscription) {
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(keyInfo.public_key),
+      });
+    }
+    try {
+      await api('/push/subscribe', {
+        method: 'POST', body: pushSubscriptionBody(subscription),
+      });
+    } catch (e) {
+      // Don't leave an orphan subscription the server doesn't know about.
+      try { await subscription.unsubscribe(); } catch { /* */ }
+      throw e;
+    }
+    pushSyncedFor = `${state.user.username}|${subscription.endpoint}`;
+    toast('فُعّلت إشعارات الهاتف ✓ سيصلك تنبيه عند نزول فصل جديد.', 'success');
+    await refresh();
+  };
+
+  const disable = async () => {
+    const registration = await getPushRegistration();
+    const subscription = await registration.pushManager.getSubscription();
+    if (subscription) {
+      await api('/push/unsubscribe', {
+        method: 'POST', body: { endpoint: subscription.endpoint },
+      });
+      await subscription.unsubscribe();
+      pushSyncedFor = '';
+    }
+    toast('أُوقفت إشعارات الهاتف على هذا الجهاز.', 'success');
+    await refresh();
+  };
+
+  actionBtn.addEventListener('click', async () => {
+    if (busy) return;
+    if (mode === 'guest') {
+      requireLogin('سجّل الدخول أولًا لتفعيل إشعارات الهاتف.');
+      return;
+    }
+    busy = true;
+    actionBtn.disabled = true;
+    actionBtn.replaceChildren(icon('sync', 'spin'), 'جارٍ التنفيذ…');
+    try {
+      if (mode === 'subscribed') await disable();
+      else await enable();
+    } catch (e) {
+      toast(e.message || 'تعذّر تحديث إشعارات الهاتف.', 'error');
+      await refresh();
+    }
+    busy = false;
+    if (lastDraw) draw(...lastDraw);
+  });
+
+  refresh();
+  return box;
 }
 
 /* --------------------------------------------------------------------------
@@ -811,7 +1051,7 @@ const USER_STATUS = { reading: 'أقرأها الآن', completed: 'أنهيته
 
 function avatarNode(user, cls = 'avatar') {
   if (user && user.avatar_url) {
-    return el('img', { class: cls, src: user.avatar_url, alt: '', loading: 'lazy' });
+    return el('img', { class: cls, src: user.avatar_url, alt: '', width: 96, height: 96, loading: 'lazy', decoding: 'async' });
   }
   const name = (user && user.username) || 'ح';
   let hash = 0;
@@ -840,6 +1080,7 @@ async function loadMe() {
     state.user = null;
   }
   updateAccountNav();
+  if (state.user) syncPushSubscription();
 }
 
 function requireLogin(message) {
@@ -865,6 +1106,7 @@ function openAuthModal(mode = 'login') {
     toast(isLogin ? `أهلًا بعودتك، ${d.user.username}` : `أهلًا بك في حِبْر، ${d.user.username}`, 'success');
     if (state.route.name === 'library') render();
     pollNotifications();
+    syncPushSubscription();
   };
 
   const drawVerify = (verification) => {
@@ -1108,7 +1350,8 @@ function parseRoute() {
   if (parts[0] === 'library') return { name: 'library', section: 'library', params };
   if (parts[0] === 'manga' && parts[1]) return { name: 'manga', id: parts[1], params };
   if (parts[0] === 'read' && parts[1]) return { name: 'read', chapterId: Number(parts[1]), params };
-  return { name: 'library', section: 'home', params };
+  if (!parts.length) return { name: 'library', section: 'home', params };
+  return { name: 'not-found', params };
 }
 
 function updateNav() {
@@ -1156,9 +1399,27 @@ function render() {
   else if (name === 'history') renderHistoryView();
   else if (name === 'manga') renderDetailView();
   else if (name === 'read') renderReaderView();
+  else if (name === 'not-found') renderNotFoundView();
   else renderLibraryView();
 }
 
+
+/* --------------------------------------------------------------------------
+   404: unknown hash route
+   -------------------------------------------------------------------------- */
+
+function renderNotFoundView() {
+  document.title = 'الصفحة غير موجودة — حِبْر';
+  const app = document.getElementById('app');
+  app.replaceChildren(el('div', { class: 'view' },
+    el('div', { class: 'empty not-found' },
+      el('div', { class: 'empty-art', 'aria-hidden': 'true' }, 'ح'),
+      el('h3', {}, 'هذه الصفحة غير موجودة'),
+      el('p', {}, 'يبدو أن الرابط الذي فتحته لا يقود إلى أي صفحة في حِبْر — ربما نُقل العمل أو كُتب الرابط خطأً.'),
+      el('div', { class: 'empty-actions' },
+        el('a', { class: 'btn btn-primary btn-lg', href: '#/' }, icon('home'), 'العودة إلى الرئيسية'),
+        el('a', { class: 'btn btn-ghost btn-lg', href: '#/discover' }, icon('search'), 'اكتشف مانغا جديدة')))));
+}
 
 /* --------------------------------------------------------------------------
    Profile: avatar, email, reading level, stats
@@ -1312,6 +1573,7 @@ function buildProfileView(data) {
     el('span', { class: 'switch-track' }),
     el('span', {}, 'إشعار بالبريد عند نزول فصل جديد لمانغا أتابعها')));
   view.append(emailBox);
+  view.append(buildPushOptIn({ card: true }));
   if (user.is_admin) view.append(buildAdminStatsSection(), buildAdminReportsSection());
   return view;
 }
@@ -2110,7 +2372,7 @@ async function openNotifications() {
       ),
       el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
     ),
-    el('div', { class: 'modal-body' }, body),
+    el('div', { class: 'modal-body' }, buildPushOptIn(), body),
     el('div', { class: 'modal-foot' },
       el('span', { class: 'modal-note' }, 'تُحدَّث القائمة تلقائيًا كل بضع ثوانٍ أثناء فتح التطبيق.'),
       markBtn)
@@ -2308,7 +2570,7 @@ function buildDetailView(d) {
   const hero = el('section', { class: 'detail-hero' },
     el('div', { class: 'detail-backdrop', style: d.cover_url ? { backgroundImage: `url("${d.cover_url}")` } : {} }),
     el('div', { class: 'detail-hero-inner' },
-      el('div', { class: 'detail-cover' }, coverNode(d)),
+      el('div', { class: 'detail-cover' }, coverNode(d, { eager: true })),
       el('div', { class: 'detail-info' },
         el('h1', { class: 'detail-title' }, displayTitle(d)),
         d.title_ar && d.title_ar !== d.title ? el('p', { class: 'detail-alt' }, d.title_ar) : null,
@@ -3070,7 +3332,10 @@ function openReaderDom(reader) {
   // ---- main stage ----
   const stage = el('div', { class: 'reader-stage', id: 'reader-stage' });
   const banner = el('div', { class: 'reader-banner hidden' });
-  const main = el('div', { class: 'reader-main' }, stage, banner);
+  const offlineBanner = el('div', {
+    class: 'reader-banner reader-offline-banner hidden', role: 'status',
+  }, icon('alert'), el('span', {}, 'أنت دون اتصال — تقرأ نسخة محفوظة'));
+  const main = el('div', { class: 'reader-main' }, stage, offlineBanner, banner);
 
   // ---- bottom bar ----
   const prevPageBtn = el('button', { class: 'reader-btn', type: 'button', title: 'الصفحة السابقة', 'aria-label': 'الصفحة السابقة', onclick: () => readerStep(reader, -1) }, icon('chevron-right'));
@@ -3109,7 +3374,7 @@ function openReaderDom(reader) {
     'aria-valuenow': '0' }, progressFill);
   const settingsPanel = buildReaderSettingsPanel(reader);
   root.replaceChildren(top, progress, main, bar, settingsPanel);
-  Object.assign(reader.dom, { stage, banner, img: null, img2: null, veil: null, spreadWrap: null, prevZone: null, nextZone: null, counter, range, prevPageBtn, nextPageBtn, translateBtn, modePagesBtn, modeScrollBtn, zoomBtn, origBtn, spreadBtn, dirBtn, downloadBtn, editorBtn, settingsBtn, settingsPanel, progress, progressFill, webtoonPages: [] });
+  Object.assign(reader.dom, { stage, banner, offlineBanner, img: null, img2: null, veil: null, spreadWrap: null, prevZone: null, nextZone: null, counter, range, prevPageBtn, nextPageBtn, translateBtn, modePagesBtn, modeScrollBtn, zoomBtn, origBtn, spreadBtn, dirBtn, downloadBtn, editorBtn, settingsBtn, settingsPanel, progress, progressFill, webtoonPages: [] });
   recordLocalHistory(reader);
 
   // ---- keyboard (direction-aware: RTL = left arrow advances, LTR = right arrow advances) ----
@@ -3159,6 +3424,7 @@ function openReaderDom(reader) {
   applyReaderMode(reader);
   renderReaderControls(reader);
   renderBanner(reader);
+  updateReaderOfflineNotice(reader);
   scheduleReaderPoll(reader);
   queueProgressSave(reader);
 }
@@ -3391,7 +3657,7 @@ function buildPagedStage(reader) {
   stage.className = 'reader-stage' + (reader.zoom === 'width' ? ' zoom-width' : '') + (isLtr ? ' ltr' : '') + (reader.spread ? ' spread' : '');
   stage.scrollTop = 0;
 
-  const img = el('img', { class: 'page-img', alt: '', draggable: false, loading: 'eager', decoding: 'async' });
+  const img = el('img', { class: 'page-img', alt: '', draggable: false, loading: 'eager', fetchpriority: 'high', decoding: 'async' });
   const img2 = el('img', { class: 'page-img second', alt: '', draggable: false, loading: 'lazy', decoding: 'async' });
   const wrap = el('div', { class: 'spread-wrap' }, img, img2);
   const veil = el('div', { class: 'reader-veil' });
@@ -3478,6 +3744,7 @@ function loadPagedImage(reader, bust = '') {
     if (reader.prefetched.has(key)) continue;
     reader.prefetched.add(key);
     const pre = new Image();
+    pre.decoding = 'async';
     pre.src = pageUrl(reader, next);
   }
 }
@@ -3497,7 +3764,13 @@ function buildWebtoonStage(reader) {
 
   const pagesEls = [];
   for (let i = 0; i < reader.pages; i++) {
-    const img = el('img', { alt: `صفحة ${i + 1}`, draggable: false, loading: 'lazy', decoding: 'async' });
+    const isFirst = i === reader.index;
+    const img = el('img', {
+      alt: `صفحة ${i + 1}`, draggable: false,
+      loading: isFirst ? 'eager' : 'lazy',
+      fetchpriority: isFirst ? 'high' : 'low',
+      decoding: 'async',
+    });
     const page = el('div', { class: 'webtoon-page', dataset: { index: String(i) }, style: { aspectRatio: '19 / 30' } },
       el('div', { class: 'page-loader' }, el('div', { class: 'spinner' })),
       img
@@ -3648,6 +3921,16 @@ function updateReaderBar(reader) {
     reader.dom.progressFill.style.width = `${pct}%`;
     if (reader.dom.progress) reader.dom.progress.setAttribute('aria-valuenow', String(pct));
   }
+}
+
+/** Clear offline notice: shown when the chapter came from the on-device
+ *  copy (offlineOnly) or the browser reports no connection. Pages may be
+ *  served from the explicit IndexedDB save or the SW page cache. */
+function updateReaderOfflineNotice(reader) {
+  const node = reader && reader.dom && reader.dom.offlineBanner;
+  if (!node) return;
+  const offline = Boolean(reader.offlineOnly) || !navigator.onLine;
+  node.classList.toggle('hidden', !offline);
 }
 
 function renderBanner(reader) {
@@ -4455,7 +4738,7 @@ function buildHeroCarousel(rawItems) {
         style: (item.cover_url || item.cover_remote)
           ? { backgroundImage: `url("${item.cover_url || item.cover_remote}")` } : {} }),
       el('div', { class: 'featured-inner' },
-        el('div', { class: 'featured-cover' }, coverNode(item)),
+        el('div', { class: 'featured-cover' }, coverNode(item, { eager: idx === 0 })),
         el('div', { class: 'featured-info' },
           el('div', { class: 'hero-eyebrow' }, idx === 0 ? 'الأكثر شعبية الآن' : `في الصدارة · ${idx + 1}`),
           el('h2', { class: 'featured-title' }, displayTitle(item)),
@@ -5620,6 +5903,36 @@ document.getElementById('nav-library').addEventListener('click', () => {
   }
 });
 window.addEventListener('hashchange', onRouteChange);
+
+// ---- push notification click routed from the service worker ----
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    const data = event.data || {};
+    if (data.type !== 'hibr:navigate' || typeof data.url !== 'string') return;
+    const hash = data.url.startsWith('#') ? data.url : '#/';
+    if (location.hash === hash) {
+      state.route = parseRoute();
+      render();
+    } else {
+      location.hash = hash;
+    }
+  });
+}
+
+// ---- connectivity: toast + reader offline notice ----
+window.addEventListener('offline', () => {
+  toast('انقطع الاتصال بالإنترنت — الصفحات المحفوظة على جهازك ما تزال تعمل.', 'info');
+  if (state.reader) updateReaderOfflineNotice(state.reader);
+});
+window.addEventListener('online', () => {
+  toast('عاد الاتصال بالإنترنت ✓', 'success');
+  if (state.reader) {
+    state.reader.offlineOnly = false;
+    updateReaderOfflineNotice(state.reader);
+  }
+  pollNotifications();
+  syncPushSubscription();
+});
 
 // ---- PWA: service worker + install prompt ----
 if ('serviceWorker' in navigator && !window.HIBR_NO_SW

@@ -111,6 +111,10 @@ def run_migrations() -> None:
         "CREATE INDEX IF NOT EXISTS ix_manga_views_day ON manga_views (day)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_rating_user_manga ON ratings (user_id, manga_id)",
         "CREATE INDEX IF NOT EXISTS ix_ratings_manga ON ratings (manga_id)",
+        # push_subscriptions is a new table made by create_all; these cover
+        # databases where it was created without the unique/index columns.
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_push_subscriptions_endpoint ON push_subscriptions (endpoint)",
+        "CREATE INDEX IF NOT EXISTS ix_push_subscriptions_user ON push_subscriptions (user_id)",
     ):
         try:
             with engine.begin() as conn:

@@ -20,7 +20,7 @@ from pathlib import Path
 import httpx
 from sqlalchemy import delete, func, select
 
-from . import asq, blobstore, glossary, mailer, models
+from . import asq, blobstore, glossary, mailer, models, push
 from .config import (
     CHAPTERS_DIR,
     COVERS_DIR,
@@ -221,11 +221,22 @@ def notify_new_chapters(manga_id: str, manga_title: str, count: int,
         notify("new_chapter", title, body, manga_id=manga_id, dedupe_key=dedupe)
         return 0
     created = 0
+    created_uids: list[int] = []
     for uid in follower_ids:
         if notify("new_chapter", title, body, manga_id=manga_id,
                   chapter_id=(chapter_ids[-1] if chapter_ids else None),
                   user_id=uid, dedupe_key=dedupe):
             created += 1
+            created_uids.append(uid)
+    if created_uids:
+        # Web Push only where the in-app notification was actually created,
+        # so the dedupe above also dedupes pushes. Best-effort thread,
+        # like email; send_push_to_user never raises.
+        def _push_all() -> None:
+            for uid in created_uids:
+                push.send_push_to_user(uid, title, body,
+                                       url=f"#/manga/{manga_id}", tag=dedupe)
+        threading.Thread(target=_push_all, name="hibr-push", daemon=True).start()
     if emails and mailer.email_configured():
         def _send_all() -> None:
             for email, username in emails:

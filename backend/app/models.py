@@ -327,6 +327,29 @@ class MangaView(Base):
     count = Column(Integer, nullable=False, default=0, server_default="0")
 
 
+class PushSubscription(Base):
+    """One browser/device Web Push subscription for a reader account.
+
+    ``endpoint`` is the push service URL handed out by the browser; it is
+    unique across accounts (re-subscribing the same device reassigns the
+    row to whoever is signed in). ``p256dh``/``auth`` are the subscription
+    keys (base64url, as the browser reports them) used to encrypt payloads.
+    Dead subscriptions (push service answers 404/410) are deleted by
+    ``push.send_push_to_user``.
+    """
+
+    __tablename__ = "push_subscriptions"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"),
+                     nullable=False, index=True)
+    endpoint = Column(Text, nullable=False, unique=True)
+    p256dh = Column(String(255), nullable=False)
+    auth = Column(String(255), nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    last_seen_at = Column(DateTime, default=utcnow, nullable=False)
+
+
 class Rating(Base):
     """One reader's 1-5 star rating of a manga (unique per reader+manga)."""
 

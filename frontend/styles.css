@@ -3606,3 +3606,43 @@ img, video, svg { max-width: 100%; }
   .profile-head { padding: 18px 16px; gap: 14px; }
   .avatar-xl { width: 84px; height: 84px; font-size: 40px; }
 }
+
+/* --------------------------------------------------------------------------
+   v12: push opt-in, reader offline notice, 404 actions, image boxes
+   -------------------------------------------------------------------------- */
+.cover-wrap img, .detail-cover img { aspect-ratio: 2 / 3; }
+.detail-cover img { object-fit: cover; display: block; }
+.avatar { aspect-ratio: 1 / 1; }
+
+.push-optin {
+  border: 2px dashed var(--accent);
+  border-radius: var(--radius);
+  background: var(--card);
+  padding: 16px 18px;
+  margin: 0 0 16px;
+}
+.push-optin.profile-card { margin: 0 0 18px; }
+.push-optin-head { display: flex; align-items: center; gap: 9px; }
+.push-optin-head .icon { color: var(--accent); flex: 0 0 auto; }
+.push-optin-title {
+  margin: 0; font-family: var(--font-display);
+  font-size: 19px; line-height: 1.5;
+}
+.push-optin-status { margin: 8px 0 12px; color: var(--muted); line-height: 1.85; font-size: 14.5px; }
+.push-optin[data-state="subscribed"] { border-style: solid; border-color: var(--teal, var(--accent)); }
+.push-optin-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.push-optin-btn { min-height: 44px; }
+
+.reader-offline-banner { top: 62px; z-index: 6; }
+
+.empty-actions {
+  display: flex; flex-wrap: wrap; gap: 12px;
+  justify-content: center; margin-top: 22px;
+}
+.not-found .empty-art { font-size: 52px; }
+
+@media (max-width: 640px) {
+  .push-optin { padding: 14px; }
+  .push-optin-btn { width: 100%; justify-content: center; }
+  .reader-offline-banner { top: 56px; }
+}
