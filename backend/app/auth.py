@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -15,6 +16,7 @@ from . import models
 _PBKDF2_ROUNDS = 210_000
 _USERNAME_RE = re.compile(r"^[\w\u0600-\u06FF][\w\u0600-\u06FF.\-]{2,39}$", re.UNICODE)
 SESSION_DAYS = int(os.getenv("HIBR_SESSION_DAYS", "30"))
+logger = logging.getLogger("hibr.auth")
 
 
 def validate_username(username: str) -> str:
@@ -135,11 +137,17 @@ def validate_email(email: str) -> str:
     return value
 
 
-def _code_hash(user_id: int, email: str, code: str) -> str:
-    return hashlib.sha256(f"{user_id}:{email}:{code}".encode()).hexdigest()
+def _code_hash(user_id: int, email: str, code: str, purpose: str = "verify_email") -> str:
+    # verify_email keeps its original hash format so codes issued before
+    # password-reset existed stay valid; other purposes are namespaced so a
+    # verification code can never double as a reset code (or vice versa).
+    if purpose == "verify_email":
+        return hashlib.sha256(f"{user_id}:{email}:{code}".encode()).hexdigest()
+    return hashlib.sha256(f"{purpose}:{user_id}:{email}:{code}".encode()).hexdigest()
 
 
-def issue_email_code(session, user: models.User, *, force: bool = False) -> tuple[str | None, int]:
+def issue_email_code(session, user: models.User, *, force: bool = False,
+                     purpose: str = "verify_email") -> tuple[str | None, int]:
     """Create a fresh 6-digit code for the user's email.
 
     Returns (code, cooldown_seconds_left). Code is None when the resend
@@ -149,7 +157,9 @@ def issue_email_code(session, user: models.User, *, force: bool = False) -> tupl
     now = models.utcnow()
     latest = session.scalar(
         select(models.EmailCode)
-        .where(models.EmailCode.user_id == user.id, models.EmailCode.consumed_at.is_(None))
+        .where(models.EmailCode.user_id == user.id,
+               models.EmailCode.purpose == purpose,
+               models.EmailCode.consumed_at.is_(None))
         .order_by(models.EmailCode.id.desc())
     )
     if latest is not None and not force:
@@ -163,7 +173,8 @@ def issue_email_code(session, user: models.User, *, force: bool = False) -> tupl
         models.EmailCode(
             user_id=user.id,
             email=user.email,
-            code_hash=_code_hash(user.id, user.email, code),
+            code_hash=_code_hash(user.id, user.email, code, purpose),
+            purpose=purpose,
             expires_at=now + timedelta(minutes=CODE_TTL_MINUTES),
             last_sent_at=now,
         )
@@ -172,13 +183,16 @@ def issue_email_code(session, user: models.User, *, force: bool = False) -> tupl
     return code, 0
 
 
-def verify_email_code(session, user: models.User, code: str) -> bool:
-    """Check a code; marks the email verified on success. Raises ValueError
-    with an Arabic message for expired/exhausted codes."""
+def check_email_code(session, user: models.User, code: str,
+                     purpose: str = "verify_email") -> bool:
+    """Check (and consume) a code for one purpose. Raises ValueError with an
+    Arabic message for expired/exhausted/missing codes."""
     now = models.utcnow()
     row = session.scalar(
         select(models.EmailCode)
-        .where(models.EmailCode.user_id == user.id, models.EmailCode.consumed_at.is_(None))
+        .where(models.EmailCode.user_id == user.id,
+               models.EmailCode.purpose == purpose,
+               models.EmailCode.consumed_at.is_(None))
         .order_by(models.EmailCode.id.desc())
     )
     if row is None or row.email != user.email:
@@ -190,13 +204,74 @@ def verify_email_code(session, user: models.User, code: str) -> bool:
         row.consumed_at = now
         raise ValueError("تجاوزت عدد المحاولات، اطلب رمزًا جديدًا")
     row.attempts += 1
-    candidate = _code_hash(user.id, user.email, (code or "").strip())
+    candidate = _code_hash(user.id, user.email, (code or "").strip(), purpose)
     if not hmac.compare_digest(candidate, row.code_hash):
         session.flush()
         return False
     row.consumed_at = now
-    user.email_verified = True
     session.flush()
+    return True
+
+
+def verify_email_code(session, user: models.User, code: str) -> bool:
+    """Check a verification code; marks the email verified on success."""
+    ok = check_email_code(session, user, code, purpose="verify_email")
+    if ok:
+        user.email_verified = True
+        session.flush()
+    return ok
+
+
+def revoke_all_sessions(session, user_id: int) -> None:
+    for row in session.scalars(
+            select(models.UserSession).where(models.UserSession.user_id == user_id)):
+        session.delete(row)
+    session.flush()
+
+
+def apply_owner_reset(session, environ=None) -> bool:
+    """Emergency owner password reset via environment (startup only).
+
+    If HIBR_OWNER_RESET_USERNAME and HIBR_OWNER_RESET_PASSWORD are both set,
+    that user's password is reset (hashed) and their sessions revoked, so
+    the site owner can regain access by setting the vars on the host
+    (e.g. Render) himself. Runs once per startup; the vars must be removed
+    afterwards or every restart resets the password again. The password is
+    never logged.
+    """
+    env = os.environ if environ is None else environ
+    username = (env.get("HIBR_OWNER_RESET_USERNAME") or "").strip()
+    password = env.get("HIBR_OWNER_RESET_PASSWORD") or ""
+    if not username and not password:
+        return False
+    if not username or not password:
+        logger.warning(
+            "Owner password reset NOT applied: set BOTH "
+            "HIBR_OWNER_RESET_USERNAME and HIBR_OWNER_RESET_PASSWORD, "
+            "then remove them after regaining access.")
+        return False
+    try:
+        validate_password(password)
+    except ValueError:
+        logger.warning(
+            "Owner password reset NOT applied for %r: password must be "
+            "8-128 characters. Fix HIBR_OWNER_RESET_PASSWORD and restart.",
+            username)
+        return False
+    user = session.scalar(select(models.User).where(models.User.username == username))
+    if user is None:
+        logger.warning(
+            "Owner password reset NOT applied: no user named %r exists. "
+            "Check HIBR_OWNER_RESET_USERNAME.", username)
+        return False
+    user.password_hash = hash_password(password)
+    revoke_all_sessions(session, user.id)
+    session.flush()
+    logger.warning(
+        "OWNER PASSWORD RESET APPLIED for user %r via "
+        "HIBR_OWNER_RESET_USERNAME/HIBR_OWNER_RESET_PASSWORD. "
+        "Log in now, then REMOVE both variables from the host environment "
+        "so the password is not reset on every restart.", username)
     return True
 
 

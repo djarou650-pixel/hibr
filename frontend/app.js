@@ -584,6 +584,66 @@ function openAuthModal(mode = 'login') {
     code.focus();
   };
 
+
+  const drawForgot = (prefill = '') => {
+    const identifier = el('input', { class: 'auth-input', type: 'text',
+      autocomplete: 'username', placeholder: 'اسم المستخدم أو البريد الإلكتروني',
+      'aria-label': 'اسم المستخدم أو البريد', value: prefill });
+    const code = el('input', { class: 'auth-input code-input', type: 'text', inputmode: 'numeric',
+      autocomplete: 'one-time-code', maxlength: '6', placeholder: 'رمز إعادة التعيين (6 أرقام)',
+      'aria-label': 'رمز إعادة التعيين' });
+    const newPassword = el('input', { class: 'auth-input', type: 'password',
+      autocomplete: 'new-password', placeholder: 'كلمة المرور الجديدة (8 أحرف على الأقل)',
+      'aria-label': 'كلمة المرور الجديدة' });
+    const error = el('div', { class: 'error-box hidden' }, icon('alert'), el('div', {}));
+    const note = el('p', { class: 'modal-note' },
+      'اكتب اسم المستخدم أو بريدك، وسنرسل رمزًا إلى بريدك المؤكد إن وُجد حساب به.');
+    const sendBtn = el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button' },
+      'إرسال رمز إعادة التعيين');
+    const resetBtn = el('button', { class: 'btn btn-primary btn-lg auth-submit hidden', type: 'button' },
+      'تعيين كلمة المرور الجديدة');
+    const backBtn = el('button', { class: 'btn btn-ghost auth-submit', type: 'button' },
+      'عودة إلى تسجيل الدخول');
+    const showError = (msg) => { error.classList.remove('hidden'); error.lastChild.textContent = msg; };
+    sendBtn.addEventListener('click', async () => {
+      sendBtn.disabled = true;
+      error.classList.add('hidden');
+      try {
+        const d = await api('/auth/forgot-password',
+          { method: 'POST', body: { identifier: identifier.value.trim() } });
+        note.textContent = d.message || 'إن وُجد حساب بهذا الاسم أو البريد وله بريد مؤكد، فقد أرسلنا إليه رمزًا.';
+        code.classList.remove('hidden');
+        newPassword.classList.remove('hidden');
+        resetBtn.classList.remove('hidden');
+        sendBtn.textContent = 'إعادة إرسال الرمز';
+        code.focus();
+      } catch (e) { showError(e.message); }
+      sendBtn.disabled = false;
+    });
+    const doReset = async () => {
+      resetBtn.disabled = true;
+      error.classList.add('hidden');
+      try {
+        await api('/auth/reset-password', { method: 'POST', body: {
+          identifier: identifier.value.trim(), code: code.value.trim(),
+          new_password: newPassword.value } });
+        current = 'login';
+        draw();
+        toast('تم تغيير كلمة المرور، سجّل الدخول الآن بكلمتك الجديدة.', 'success');
+      } catch (e) { showError(e.message); resetBtn.disabled = false; }
+    };
+    resetBtn.addEventListener('click', doReset);
+    newPassword.addEventListener('keydown', (e) => { if (e.key === 'Enter') doReset(); });
+    backBtn.addEventListener('click', () => { current = 'login'; draw(); });
+    code.classList.add('hidden');
+    newPassword.classList.add('hidden');
+    body.replaceChildren(
+      el('div', { class: 'auth-profile' },
+        el('div', {}, el('b', {}, 'نسيت كلمة المرور؟'), note)),
+      error, identifier, sendBtn, code, newPassword, resetBtn, backBtn);
+    identifier.focus();
+  };
+
   const draw = () => {
     const isLogin = current === 'login';
     const username = el('input', { class: 'auth-input', type: 'text',
@@ -624,6 +684,8 @@ function openAuthModal(mode = 'login') {
         el('button', { type: 'button', class: 'auth-tab' + (!isLogin ? ' active' : ''),
           onclick: () => { current = 'register'; draw(); } }, 'حساب جديد')),
       error, username, isLogin ? null : email, password, submit,
+      isLogin ? el('button', { type: 'button', class: 'auth-forgot',
+        onclick: () => drawForgot(username.value.trim()) }, 'نسيت كلمة المرور؟') : null,
       el('p', { class: 'modal-note' }, isLogin
         ? 'يمكنك الدخول باسم المستخدم أو ببريدك الإلكتروني.'
         : 'سنرسل رمز تأكيد إلى بريدك. أول حساب يُنشأ على هذا الخادم يرث المكتبة وتقدم القراءة الحاليين.'));

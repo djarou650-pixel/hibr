@@ -3128,3 +3128,4 @@ img {
   .level-count { margin-inline-start: 0; }
   .comment-composer { flex-wrap: wrap; }
 }
+.auth-forgot { background: none; border: 0; padding: 2px; cursor: pointer; color: inherit; text-decoration: underline; font: inherit; justify-self: center; }

@@ -44,6 +44,8 @@ async def lifespan(_app: FastAPI):
     ensure_dirs()
     Base.metadata.create_all(engine)
     run_migrations()
+    with session_scope() as _s:
+        auth.apply_owner_reset(_s)  # no-op unless owner reset vars are set
     pipeline.start_background()
     logger.info("Hibr backend ready (data dir: %s)", pipeline.CHAPTERS_DIR.parent)
     try:
@@ -67,7 +69,8 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 
 _PIN_EXEMPT = {"/api/health", "/api/cron/poll", "/api/auth/register", "/api/auth/login",
-               "/api/auth/verify-email", "/api/auth/resend-code"}
+               "/api/auth/verify-email", "/api/auth/resend-code",
+               "/api/auth/forgot-password", "/api/auth/reset-password"}
 
 
 @app.middleware("http")
@@ -417,6 +420,16 @@ class VerifyEmailBody(BaseModel):
     code: str
 
 
+class ForgotPasswordBody(BaseModel):
+    identifier: str = ""  # username or email
+
+
+class ResetPasswordBody(BaseModel):
+    identifier: str = ""
+    code: str = ""
+    new_password: str = ""
+
+
 class EmailBody(BaseModel):
     email: str
 
@@ -626,6 +639,71 @@ def auth_resend_code(request: Request) -> dict:
                 status_code=429,
                 detail=f"انتظر {result['cooldown_seconds']} ثانية قبل طلب رمز جديد")
         return {"ok": True, "email_verification": result}
+
+
+_GENERIC_RESET_MESSAGE = (
+    "إن وُجد حساب بهذا الاسم أو البريد وله بريد مؤكد، "
+    "فقد أرسلنا إليه رمز إعادة تعيين كلمة المرور."
+)
+
+
+def _user_by_identifier(session, identifier: str) -> models.User | None:
+    value = (identifier or "").strip()
+    if not value:
+        return None
+    return session.scalar(
+        select(models.User).where(
+            or_(models.User.username == value, models.User.email == value.lower())
+        )
+    )
+
+
+@app.post("/api/auth/forgot-password")
+def auth_forgot_password(body: ForgotPasswordBody) -> dict:
+    """Request a password-reset code by email.
+
+    Always answers with the same generic message so the endpoint cannot be
+    used to discover whether an account/email exists. A code is only issued
+    and sent when the account exists and has a verified email.
+    """
+    result: dict = {"ok": True, "message": _GENERIC_RESET_MESSAGE}
+    with session_scope() as s:
+        user = _user_by_identifier(s, body.identifier)
+        if user is not None and user.email and user.email_verified:
+            code, _cooldown = auth.issue_email_code(s, user, purpose="password_reset")
+            if code is not None:
+                mailer.send_password_reset_code(user.email, user.username, code)
+                if mailer.dev_echo():
+                    result["dev_code"] = code  # local development only
+    return result
+
+
+@app.post("/api/auth/reset-password")
+def auth_reset_password(body: ResetPasswordBody) -> dict:
+    try:
+        new_password = auth.validate_password(body.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    error: str | None = None
+    with session_scope() as s:
+        user = _user_by_identifier(s, body.identifier)
+        if user is None or not user.email or not user.email_verified:
+            error = "الرمز غير صحيح أو انتهت صلاحيته، اطلب رمزًا جديدًا"
+        else:
+            try:
+                ok = auth.check_email_code(s, user, body.code, purpose="password_reset")
+            except ValueError:
+                error = "الرمز غير صحيح أو انتهت صلاحيته، اطلب رمزًا جديدًا"
+            else:
+                if not ok:
+                    error = "الرمز غير صحيح أو انتهت صلاحيته، اطلب رمزًا جديدًا"
+                else:
+                    user.password_hash = auth.hash_password(new_password)
+                    auth.revoke_all_sessions(s, user.id)
+                    s.flush()
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    return {"ok": True, "message": "تم تغيير كلمة المرور، سجّل الدخول الآن بكلمتك الجديدة."}
 
 
 @app.get("/api/search")

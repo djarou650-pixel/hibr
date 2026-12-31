@@ -94,3 +94,15 @@ def send_new_chapter_email(to: str, username: str, manga_title: str, count: int)
         "يمكنك إيقاف إشعارات البريد من ملفك الشخصي في أي وقت.\n"
     )
     return send_email(to, f"فصل جديد من «{manga_title}»", body)
+
+
+def send_password_reset_code(to: str, username: str, code: str) -> tuple[bool, str | None]:
+    body = (
+        f"أهلًا {username}،\n\n"
+        f"رمز إعادة تعيين كلمة مرورك في حِبْر هو: {code}\n\n"
+        "الرمز صالح لمدة 15 دقيقة. إن لم تطلب إعادة التعيين فتجاهل هذه "
+        "الرسالة، وكلمة مرورك لن تتغير.\n"
+    )
+    if dev_echo():
+        logger.info("DEV password reset code for %s: %s", to, code)
+    return send_email(to, "رمز إعادة تعيين كلمة المرور في حِبْر", body)
