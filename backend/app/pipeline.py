@@ -28,6 +28,7 @@ from .config import (
     CATALOG_MAX_ROWS,
     CATALOG_MAX_SOURCE_PAGE,
     CATALOG_PAGES_PER_RUN,
+    CATALOG_START_DELAY_SECONDS,
     CHAPTERS_DIR,
     COVERS_DIR,
     DEFAULT_FONT_KEY,
@@ -451,6 +452,41 @@ def ingest_catalog_items(items, *, genre: str | None = None,
     return {"inserted": inserted, "updated": updated, "skipped": skipped}
 
 
+_ingest_executor: ThreadPoolExecutor | None = None
+_ingest_executor_lock = threading.Lock()
+
+
+def schedule_ingest_catalog_items(items, *, genre: str | None = None,
+                                  delay: float = 1.0) -> bool:
+    """Queue catalog ingest on ONE delayed background thread.
+
+    Request handlers used to spawn a thread per listing (two per home
+    build), each immediately competing for the free CPU and Neon pool
+    with the reader who triggered it.
+    """
+    import os
+
+    if os.getenv("HIBR_DISABLE_WORKER", "0") == "1":
+        return False
+    global _ingest_executor
+    snapshot = [dict(i) if isinstance(i, dict) else i for i in items or []]
+    if not snapshot:
+        return False
+    with _ingest_executor_lock:
+        if _ingest_executor is None:
+            _ingest_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="hibr-ingest")
+        executor = _ingest_executor
+
+    def _run() -> None:
+        if delay > 0:
+            time.sleep(delay)
+        ingest_catalog_items(snapshot, genre=genre)
+
+    executor.submit(_run)
+    return True
+
+
 def enrich_catalog(limit: int | None = None) -> dict:
     """Fill tags/status/year/author for catalog rows missing metadata.
 
@@ -548,7 +584,11 @@ def catalog_warm_once(*, pages: int | None = None,
             error = str(exc)[:300]
             logger.warning("catalog warm fetch failed (%s %s p%s): %s",
                            kind, key, start_page, exc)
+        # Yield between phases so warming never monopolises the free CPU
+        # while readers are loading pages.
+        time.sleep(0.25)
         ingest = ingest_catalog_items(items, genre=key if kind == "genre" else None)
+        time.sleep(0.25)
         enriched = enrich_catalog(enrich)
         # Advance even on failure so one broken slice cannot stall rotation;
         # an empty deep page wraps this slice back via the cursor reset.
@@ -574,8 +614,9 @@ def catalog_warm_once(*, pages: int | None = None,
 
 def _catalog_loop() -> None:
     logger.info("catalog warmer started")
-    # Let the app finish booting / serve first requests before warming.
-    if _stop.wait(20):
+    # Let the app finish booting and serve its first readers before
+    # warming; the first run used to collide with post-deploy traffic.
+    if _stop.wait(CATALOG_START_DELAY_SECONDS):
         return
     while not _stop.is_set():
         try:

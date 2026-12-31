@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import asq, models, pipeline  # noqa: E402
+from app import asq, models, pipeline, response_cache  # noqa: E402
 from app.database import Base, engine, run_migrations, session_scope  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -193,6 +193,7 @@ class ResilienceMetadataTests(unittest.TestCase):
 
         age_cache(asq.TTL_HOME + 60)
         asq.clear_memory_cache()  # simulate restart
+        response_cache.clear()
         self.source.down = True
         data = self.client.get("/api/home").json()
         self.assertTrue(data["stale"])
@@ -201,6 +202,7 @@ class ResilienceMetadataTests(unittest.TestCase):
         self.assertEqual(data["message"], asq.REFRESH_MESSAGE)
         self.assertTrue(asq.wait_for_refreshes(5))
         asq.clear_memory_cache()
+        response_cache.clear()  # response TTL passed
         data = self.client.get("/api/home").json()
         self.assertTrue(data["stale"])
         self.assertFalse(data["refreshing"])  # cooldown after failure
@@ -215,6 +217,7 @@ class ResilienceMetadataTests(unittest.TestCase):
         self.assertEqual(data["popular"][0]["id"], "asq:one-piece")
         age_cache(asq.TTL_HOME + 60)
         asq.clear_memory_cache()
+        response_cache.clear()
         self.source.title = "ون بيس المحدث"
         original_get = self.source.get
         def slow_get(url, headers=None, timeout=None):
@@ -228,6 +231,7 @@ class ResilienceMetadataTests(unittest.TestCase):
         self.assertTrue(data["refreshing"])
         self.assertEqual(data["popular"][0]["title"], "ون بيس")
         self.assertTrue(asq.wait_for_refreshes(10))
+        response_cache.clear()  # response TTL passed; rebuild picks it up
         data = self.client.get("/api/home").json()
         self.assertFalse(data["stale"])
         self.assertEqual(data["popular"][0]["title"], "ون بيس المحدث")
@@ -249,6 +253,7 @@ class ResilienceMetadataTests(unittest.TestCase):
         self.assertTrue(data["refreshing"])
         self.assertEqual(data["popular"][0]["id"], "asq:catalogued")
         self.assertTrue(asq.wait_for_refreshes(10))
+        response_cache.clear()  # degraded payload TTL passed
         data = self.client.get("/api/home").json()
         self.assertEqual(data["popular"][0]["id"], "asq:one-piece")
 

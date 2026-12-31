@@ -32,7 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import asq, models  # noqa: E402
+from app import asq, models, response_cache  # noqa: E402
 from app.database import Base, engine, run_migrations, session_scope  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -114,6 +114,10 @@ class ProfessionalTests(unittest.TestCase):
             asq, "browse_ordered", side_effect=asq.AsqError("down"))
         patcher.start()
         self.addCleanup(patcher.stop)
+        genre_patcher = mock.patch.object(
+            asq, "browse_genre", side_effect=asq.AsqError("down"))
+        genre_patcher.start()
+        self.addCleanup(genre_patcher.stop)
         self.client = TestClient(app)
         self.client.__enter__()
 
@@ -181,12 +185,15 @@ class ProfessionalTests(unittest.TestCase):
                          ["asq:source-hit", "asq:one-piece"])
         self.assertEqual(data["items"][1]["rank"], 2)
         self.assertTrue(data["items"][1]["known"])
-        self.assertFalse(data["items"][0]["known"])
+        # Fallback cards are ingested into the catalog pool on fetch.
+        self.assertTrue(data["items"][0]["known"])
 
-        # Source down too: known manga still fill the ranking.
+        # Source down too: known manga (incl. ingested catalog) fill it.
+        # Clear the response cache to simulate its TTL having passed.
+        response_cache.clear()
         data = self.client.get("/api/rankings?period=daily").json()
         self.assertTrue(data["fallback"])
-        self.assertEqual(len(data["items"]), 4)
+        self.assertEqual(len(data["items"]), 5)
 
     # -- ratings ------------------------------------------------------------
     def test_ratings_flow(self):

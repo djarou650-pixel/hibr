@@ -16,11 +16,13 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -30,12 +32,12 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import case, func, or_, select, update
+from sqlalchemy import Float, Integer, case, cast, func, literal, or_, select, union_all, update
 from sqlalchemy.exc import IntegrityError
 
-from . import asq, auth, blobstore, icons, mailer, models, pipeline, push
+from . import asq, auth, blobstore, icons, mailer, models, pipeline, push, response_cache
 from .config import BASE_DIR, COVERS_DIR, DATA_DIR, DB_PATH, DEFAULT_FONT_KEY, available_fonts, ensure_dirs
-from .database import IS_SQLITE, Base, engine, run_migrations, session_scope
+from .database import IS_SQLITE, Base, engine, read_session_scope, run_migrations, session_scope
 
 logging.basicConfig(
     level=logging.INFO,
@@ -58,6 +60,10 @@ async def lifespan(_app: FastAPI):
     except Exception:  # noqa: BLE001 - push must never block startup
         logger.warning("VAPID key setup failed at startup", exc_info=True)
     pipeline.start_background()
+    # Prewarm the public home payload in the background (delayed, single
+    # thread) so the first reader after a deploy does not pay the rebuild.
+    response_cache.schedule_refresh(
+        "home:public", _home_public_payload, delay=3.0)
     if IS_SQLITE and os.getenv("RENDER"):
         logger.warning(
             "DATABASE IS EPHEMERAL SQLITE on Render: accounts, library and "
@@ -89,6 +95,23 @@ _PIN_EXEMPT = {"/api/health", "/api/ping", "/api/cron/poll", "/api/auth/register
                "/api/auth/verify-email", "/api/auth/resend-code",
                "/api/auth/forgot-password", "/api/auth/reset-password",
                "/api/push/vapid-public-key"}
+
+
+@app.middleware("http")
+async def _server_timing(request: Request, call_next):
+    started = time.perf_counter()
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        total_ms = (time.perf_counter() - started) * 1000
+        parts = [f"total;dur={total_ms:.1f}"]
+        cache_status = getattr(request.state, "cache_status", None)
+        if cache_status:
+            parts.append(f'cache;desc="{cache_status}"')
+            response.headers["X-Hibr-Cache"] = cache_status
+        for name, dur_ms in (getattr(request.state, "timings", None) or {}).items():
+            parts.append(f"{name};dur={dur_ms:.1f}")
+        response.headers["Server-Timing"] = ", ".join(parts)
+    return response
 
 
 @app.middleware("http")
@@ -443,16 +466,55 @@ def _rating_summary(session, manga_id: str, user_id: int | None = None) -> dict:
             "my_rating": int(my_rating) if my_rating is not None else None}
 
 
-def _attach_card_stats(session, items: list[dict]) -> list[dict]:
+def _card_stats_map(session, manga_ids) -> dict[str, dict]:
+    """{manga_id: {rating_average, rating_count, views}} in ONE query.
+
+    Ratings and views used to be two sequential Neon round-trips on every
+    home/discover/rankings build; a UNION ALL halves that.
+    """
+    ids = [i for i in dict.fromkeys(manga_ids or []) if i]
+    if not ids:
+        return {}
+    ratings_q = (
+        select(models.Rating.manga_id.label("manga_id"),
+               func.avg(models.Rating.score).label("average"),
+               func.count(models.Rating.id).label("rating_count"),
+               cast(literal(None), Integer).label("views"))
+        .where(models.Rating.manga_id.in_(ids))
+        .group_by(models.Rating.manga_id)
+    )
+    views_q = (
+        select(models.MangaView.manga_id.label("manga_id"),
+               cast(literal(None), Float).label("average"),
+               cast(literal(None), Integer).label("rating_count"),
+               func.sum(models.MangaView.count).label("views"))
+        .where(models.MangaView.manga_id.in_(ids))
+        .group_by(models.MangaView.manga_id)
+    )
+    stats: dict[str, dict] = {}
+    for mid, average, rating_count, views in session.execute(
+            union_all(ratings_q, views_q)):
+        row = stats.setdefault(mid, {"rating_average": None,
+                                     "rating_count": 0, "views": 0})
+        if average is not None:
+            row["rating_average"] = round(float(average), 2)
+            row["rating_count"] = int(rating_count or 0)
+        if views is not None:
+            row["views"] = int(views or 0)
+    return stats
+
+
+def _attach_card_stats(session, items: list[dict],
+                       stats: dict[str, dict] | None = None) -> list[dict]:
     """Add rating_average / rating_count / views to card dicts in place."""
-    ids = [i.get("id") for i in items if isinstance(i, dict) and i.get("id")]
-    ratings = _rating_map(session, ids)
-    views = _views_map(session, ids)
+    if stats is None:
+        ids = [i.get("id") for i in items if isinstance(i, dict) and i.get("id")]
+        stats = _card_stats_map(session, ids)
     for item in items:
-        average, count = ratings.get(item.get("id"), (None, 0))
-        item["rating_average"] = average
-        item["rating_count"] = count
-        item.setdefault("views", views.get(item.get("id"), 0))
+        row = stats.get(item.get("id")) or {}
+        item["rating_average"] = row.get("rating_average")
+        item["rating_count"] = row.get("rating_count", 0)
+        item.setdefault("views", row.get("views", 0))
     return items
 
 
@@ -524,6 +586,44 @@ def _cache_flags() -> dict:
                     else asq.STALE_MESSAGE if stale else None),
         "cached_at": next((m.get("cached_at") for m in metas if m.get("stale")), None),
     }
+
+
+def _public_payload(payload: dict) -> dict:
+    """Strip internal cache-only keys (``_stats_by_id`` etc.) for output."""
+    return {k: v for k, v in payload.items() if not k.startswith("_")}
+
+
+def _cached_json(request: Request, payload: dict, cache_status: str,
+                 timings: dict | None = None) -> JSONResponse:
+    request.state.cache_status = cache_status
+    if timings:
+        request.state.timings = timings
+    return JSONResponse(content=_public_payload(payload))
+
+
+def _overlay_library_ids(payload: dict, library_ids: set,
+                         sections: tuple[str, ...]) -> dict:
+    """Mark in_library on cached public cards for a signed-in reader."""
+    for section in sections:
+        for item in payload.get(section) or []:
+            if isinstance(item, dict) and "id" in item:
+                item["in_library"] = item["id"] in library_ids
+            elif isinstance(item, dict) and "manga_id" in item:
+                item["in_library"] = item["manga_id"] in library_ids
+    return payload
+
+
+def _library_ids_for_request(request: Request) -> set:
+    """Library ids for the bearer user (2 queries), empty for guests."""
+    if not _bearer_token(request):
+        return set()
+    with read_session_scope() as s:
+        user = _current_user(s, request)
+        if user is None:
+            return set()
+        return set(s.scalars(
+            select(models.UserManga.manga_id)
+            .where(models.UserManga.user_id == user.id)))
 
 
 def _manga_detail(manga_id: str, request: Request | None = None) -> dict:
@@ -807,12 +907,20 @@ def health() -> dict:
     persistent = not IS_SQLITE
     return {"ok": True, "app": "hibr", "mode": "arabic-lite", "source": "asq",
             "db": "postgres" if persistent else "sqlite",
-            "db_persistent": persistent}
+            "db_persistent": persistent,
+            "response_cache": response_cache.status()}
 
 
 @app.get("/api/ping")
 def ping() -> dict:
-    """Lightweight keepalive probe: no DB or source calls, PIN-exempt."""
+    """Keepalive probe: returns instantly, PIN-exempt.
+
+    The 14-minute keepalive also schedules a delayed background refresh
+    of the public home payload when it is missing/stale, so readers
+    almost never pay the rebuild themselves.
+    """
+    response_cache.schedule_refresh(
+        "home:public", _home_public_payload, delay=1.0)
     return {"ok": True, "app": "hibr"}
 
 
@@ -891,7 +999,7 @@ def auth_logout(request: Request) -> dict:
 
 @app.get("/api/auth/me")
 def auth_me(request: Request) -> dict:
-    with session_scope() as s:
+    with read_session_scope() as s:
         user = _current_user(s, request)
         return {"user": _serialize_user(s, user) if user else None}
 
@@ -1152,29 +1260,51 @@ def _library_payload(session, user: models.User | None) -> dict:
     """Per-account library + continue-reading (guests get empty lists)."""
     if user is None:
         return {"items": [], "continue": [], "user": None}
-    entries = {
-        e.manga_id: e
-        for e in session.scalars(select(models.UserManga).where(models.UserManga.user_id == user.id))
-    }
-    # Batched (was: load every manga row + 3 queries per library manga,
-    # which on Neon meant dozens of round-trips per home load).
-    mangas = [
-        m for m in session.scalars(
-            select(models.Manga)
-            .where(models.Manga.id.in_(list(entries)))
-            .order_by(models.Manga.added_at.desc()))
-        if pipeline._manga_source(m) == "asq"
-    ] if entries else []
+    # One joined query for entries+mangas, then light-column batched
+    # queries for chapters/progress (full ORM rows for a 1000-chapter
+    # library were needless Neon transfer on every home load).
+    pairs = list(session.execute(
+        select(models.UserManga, models.Manga)
+        .join(models.Manga, models.Manga.id == models.UserManga.manga_id)
+        .where(models.UserManga.user_id == user.id)
+        .order_by(models.Manga.added_at.desc())))
+    entries = {e.manga_id: e for e, _m in pairs}
+    mangas = [m for _e, m in pairs if pipeline._manga_source(m) == "asq"]
     chapters_by_manga: dict[str, list] = {}
     if mangas:
-        for ch in session.scalars(select(models.Chapter).where(
-                models.Chapter.manga_id.in_([m.id for m in mangas]))):
+        for row in session.execute(
+                select(models.Chapter.id, models.Chapter.manga_id,
+                       models.Chapter.number, models.Chapter.status,
+                       models.Chapter.is_new, models.Chapter.pages_count)
+                .where(models.Chapter.manga_id.in_([m.id for m in mangas]))):
+            ch = SimpleNamespace(
+                id=row.id, manga_id=row.manga_id, number=row.number,
+                status=row.status, is_new=row.is_new,
+                pages_count=row.pages_count)
             chapters_by_manga.setdefault(ch.manga_id, []).append(ch)
-    all_chapter_ids = [c.id for cs in chapters_by_manga.values() for c in cs]
-    all_progress = _progress_map(session, user.id, all_chapter_ids)
-    all_jobs = _latest_job_map(session, [
+    all_progress = {}
+    if mangas:
+        for row in session.execute(
+                select(models.UserProgress.chapter_id,
+                       models.UserProgress.read,
+                       models.UserProgress.last_page,
+                       models.UserProgress.last_read_at)
+                .where(models.UserProgress.user_id == user.id,
+                       models.UserProgress.manga_id.in_(
+                           [m.id for m in mangas]))):
+            all_progress[row.chapter_id] = SimpleNamespace(
+                read=row.read, last_page=row.last_page,
+                last_read_at=row.last_read_at)
+    translating_ids = [
         c.id for cs in chapters_by_manga.values() for c in cs
-        if c.status in ("queued", "translating")])
+        if c.status in ("queued", "translating")]
+    all_jobs = {}
+    if translating_ids:
+        for row in session.execute(
+                select(models.Job.chapter_id, models.Job.progress)
+                .where(models.Job.chapter_id.in_(translating_ids))
+                .order_by(models.Job.id)):
+            all_jobs[row.chapter_id] = SimpleNamespace(progress=row.progress)
     items, continue_items = [], []
     for manga in mangas:
         entry = entries[manga.id]
@@ -1229,14 +1359,14 @@ def _library_payload(session, user: models.User | None) -> dict:
 
 @app.get("/api/library")
 def list_library(request: Request) -> dict:
-    with session_scope() as s:
+    with read_session_scope() as s:
         return _library_payload(s, _current_user(s, request))
 
 
 @app.get("/api/me/history")
 def my_history(request: Request) -> dict:
     """Manga this account started/read, newest activity first."""
-    with session_scope() as s:
+    with read_session_scope() as s:
         user = _require_user(s, request)
         payload = _library_payload(s, user)
         history = [i for i in payload["items"] if i.get("last_read") or i.get("chapters_read")]
@@ -1260,67 +1390,30 @@ def _home_items(raw: list[dict], library_ids: set) -> list[dict]:
     return out
 
 
-@app.get("/api/home")
-def home(request: Request) -> dict:
-    """One fast call for the professional home: featured/popular/latest + mine.
+def _home_public_payload() -> dict:
+    """Anonymous home sections, built once and response-cached.
 
-    Never blocks on the source when a saved listing or catalog rows exist
-    (stale-while-revalidate in asq); DB work is a handful of batched
-    queries regardless of catalog size (no loading every manga row).
+    Query budget on a build: source listings (SWR memory/DB cache), then
+    ONE read session with 3 queries (tag/catalog aggregates, completed
+    with chapter counts joined, card stats UNION). Fresh/stale cache
+    hits do none of this. ``_stats_by_id`` is cache-internal and lets
+    signed-in merges attach library stats without another query.
     """
-    with session_scope() as s:
-        user = _current_user(s, request)
-        library = _library_payload(s, user)
-        library_ids = {i["id"] for i in library["items"]}
-        genres = []
-        for item in library["items"]:
-            for tag in item.get("tags") or []:
-                if tag not in genres:
-                    genres.append(tag)
-        # Genre chips: tags column only, not whole manga rows.
-        tag_counts: dict[str, int] = {}
-        for (tags_json,) in s.execute(
-                select(models.Manga.tags).where(models.Manga.tags.is_not(None))):
-            for tag in _parse_tags(tags_json):
-                tag_counts[tag] = tag_counts.get(tag, 0) + 1
-        for tag, _n in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0])):
-            if tag not in genres:
-                genres.append(tag)
-        counts = _catalog_counts(s)
-        # Completed section: SQL-ordered top 18 (views, then recency).
-        views_sq = (
-            select(models.MangaView.manga_id,
-                   func.sum(models.MangaView.count).label("views"))
-            .group_by(models.MangaView.manga_id).subquery())
-        completed_rows = list(s.scalars(
-            select(models.Manga)
-            .outerjoin(views_sq, views_sq.c.manga_id == models.Manga.id)
-            .where(models.Manga.status == "completed",
-                   or_(models.Manga.source == "asq",
-                       models.Manga.id.like("asq:%")))
-            .order_by(func.coalesce(views_sq.c.views, 0).desc(),
-                      func.coalesce(models.Manga.last_new_chapter_at,
-                                    models.Manga.added_at).desc())
-            .limit(18)))
-        chapter_counts = _chapter_count_map(s, [m.id for m in completed_rows])
-        completed = [
-            _card_from_manga(m, library_ids, chapter_counts.get(m.id, 0))
-            for m in completed_rows
-        ]
-    popular, latest, source_error = [], [], None
+    started = time.perf_counter()
     asq.drain_fetch_metas()
-    # Popular + latest in parallel; each is SWR, so this is normally two
-    # memory/DB cache reads, not two source scrapes.
+
     def _browse(order):
         asq.drain_fetch_metas()
         try:
             return asq.browse_ordered(order, limit=36), None, asq.drain_fetch_metas()
         except asq.AsqError as exc:
             return None, exc, asq.drain_fetch_metas()
+
+    source_error = None
+    raws = {}
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = {order: pool.submit(contextvars.copy_context().run, _browse, order)
                    for order in ("views", "latest")}
-        raws = {}
         for order, future in futures.items():
             raw, exc, metas = future.result()
             for meta in metas:
@@ -1330,61 +1423,174 @@ def home(request: Request) -> dict:
             elif raw is not None:
                 raws[order] = raw
                 if raw and _should_ingest(metas):
-                    threading.Thread(target=pipeline.ingest_catalog_items,
-                                     args=(raw,), daemon=True).start()
-    popular = _home_items(raws.get("views") or [], library_ids)
-    latest = _home_items(raws.get("latest") or [], library_ids)
+                    pipeline.schedule_ingest_catalog_items(raw)
+    source_ms = (time.perf_counter() - started) * 1000
+    popular = _home_items(raws.get("views") or [], set())
+    latest = _home_items(raws.get("latest") or [], set())
     if not popular:
         popular = latest
-    with session_scope() as s:
+
+    db_started = time.perf_counter()
+    views_sq = (
+        select(models.MangaView.manga_id,
+               func.sum(models.MangaView.count).label("views"))
+        .group_by(models.MangaView.manga_id).subquery())
+    chapter_sq = (
+        select(models.Chapter.manga_id,
+               func.count(models.Chapter.id).label("chapters"))
+        .group_by(models.Chapter.manga_id).subquery())
+    with read_session_scope() as s:
+        # Tags + catalog counts in one scan of two light columns.
+        tag_counts: dict[str, int] = {}
+        total = catalog = 0
+        for tags_json, catalog_only in s.execute(
+                select(models.Manga.tags, models.Manga.catalog_only)):
+            total += 1
+            catalog += 1 if catalog_only else 0
+            for tag in _parse_tags(tags_json):
+                tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        counts = {"catalog_total": total, "catalog_only_total": catalog,
+                  "library_manga_total": total - catalog}
+        genres = [tag for tag, _n in sorted(
+            tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+        # Completed section: SQL-ordered top 18, chapter count joined.
+        completed = [
+            _card_from_manga(m, set(), int(chapters or 0))
+            for m, chapters in s.execute(
+                select(models.Manga, chapter_sq.c.chapters)
+                .outerjoin(views_sq, views_sq.c.manga_id == models.Manga.id)
+                .outerjoin(chapter_sq,
+                           chapter_sq.c.manga_id == models.Manga.id)
+                .where(models.Manga.status == "completed",
+                       or_(models.Manga.source == "asq",
+                           models.Manga.id.like("asq:%")))
+                .order_by(func.coalesce(views_sq.c.views, 0).desc(),
+                          func.coalesce(models.Manga.last_new_chapter_at,
+                                        models.Manga.added_at).desc())
+                .limit(18))
+        ]
         if not popular or not latest:
             # No saved listing yet (first fetch refreshing in background)
             # or source down: serve catalog rows, SQL-limited.
             if not popular:
-                rows = list(s.scalars(
-                    select(models.Manga)
-                    .outerjoin(views_sq, views_sq.c.manga_id == models.Manga.id)
-                    .where(or_(models.Manga.source == "asq",
-                               models.Manga.id.like("asq:%")))
-                    .order_by(func.coalesce(views_sq.c.views, 0).desc(),
-                              func.coalesce(models.Manga.catalog_seen_at,
-                                            models.Manga.added_at).desc())
-                    .limit(36)))
-                pool_counts = _chapter_count_map(s, [m.id for m in rows])
-                popular = [_card_from_manga(m, library_ids,
-                                            pool_counts.get(m.id, 0))
-                           for m in rows]
+                popular = [
+                    _card_from_manga(m, set(), int(chapters or 0))
+                    for m, chapters in s.execute(
+                        select(models.Manga, chapter_sq.c.chapters)
+                        .outerjoin(views_sq,
+                                   views_sq.c.manga_id == models.Manga.id)
+                        .outerjoin(chapter_sq,
+                                   chapter_sq.c.manga_id == models.Manga.id)
+                        .where(or_(models.Manga.source == "asq",
+                                   models.Manga.id.like("asq:%")))
+                        .order_by(func.coalesce(views_sq.c.views, 0).desc(),
+                                  func.coalesce(models.Manga.catalog_seen_at,
+                                                models.Manga.added_at).desc())
+                        .limit(36))
+                ]
             if not latest:
-                rows = list(s.scalars(
-                    select(models.Manga)
-                    .where(or_(models.Manga.source == "asq",
-                               models.Manga.id.like("asq:%")))
-                    .order_by(func.coalesce(models.Manga.last_new_chapter_at,
-                                            models.Manga.catalog_seen_at,
-                                            models.Manga.added_at).desc())
-                    .limit(36)))
-                pool_counts = _chapter_count_map(s, [m.id for m in rows])
-                latest = [_card_from_manga(m, library_ids,
-                                           pool_counts.get(m.id, 0))
-                          for m in rows]
-        # One batched stats attach for every section (was 4x2 queries).
-        _attach_card_stats(
-            s, completed + library["items"] + popular + latest)
-    favorites = [i for i in library["items"] if i.get("favorite")]
-    return {
-        "user": library["user"],
-        "featured": [],  # frontend falls back to popular[:5]; avoids duplicating 5 cards
+                latest = [
+                    _card_from_manga(m, set(), int(chapters or 0))
+                    for m, chapters in s.execute(
+                        select(models.Manga, chapter_sq.c.chapters)
+                        .outerjoin(chapter_sq,
+                                   chapter_sq.c.manga_id == models.Manga.id)
+                        .where(or_(models.Manga.source == "asq",
+                                   models.Manga.id.like("asq:%")))
+                        .order_by(func.coalesce(
+                            models.Manga.last_new_chapter_at,
+                            models.Manga.catalog_seen_at,
+                            models.Manga.added_at).desc())
+                        .limit(36))
+                ]
+        stats = _card_stats_map(
+            s, [i.get("id") for i in completed + popular + latest])
+        _attach_card_stats(s, completed + popular + latest, stats=stats)
+    db_ms = (time.perf_counter() - db_started) * 1000
+    logger.info("home public build: source=%.0fms db=%.0fms total=%.0fms",
+                source_ms, db_ms, (time.perf_counter() - started) * 1000)
+    flags = _cache_flags()
+    payload = {
+        "featured": [],  # frontend falls back to popular[:5]
         "popular": popular,
         "latest": latest,
         "completed": completed,
-        "continue": library["continue"],
-        "library": library["items"][:18],
-        "favorites": favorites[:18],
         "genres": (genres + [g for g in _GENRE_CHIPS if g not in genres])[:14],
         **counts,
         "source_error": source_error,
-        **_cache_flags(),
+        "_stats_by_id": stats,
+        **flags,
     }
+    if source_error or flags.get("refreshing") or flags.get("stale"):
+        # Degraded/refreshing payload: keep it only briefly so recovered
+        # source data surfaces within seconds, not after the full TTL.
+        return payload, 10.0, 120.0
+    return payload
+
+
+@app.get("/api/home")
+def home(request: Request):
+    """Professional home: cached public sections + light per-user merge.
+
+    Anonymous fresh/stale hits do zero DB/source work. Signed-in readers
+    reuse the same public payload and only pay their private library
+    queries; in_library flags and library stats are overlaid in memory.
+    """
+    started = time.perf_counter()
+    public, cache_status = response_cache.get_or_build(
+        "home:public", _home_public_payload)
+    timings = {"public": (time.perf_counter() - started) * 1000}
+
+    library = {"items": [], "continue": [], "user": None}
+    if _bearer_token(request):
+        private_started = time.perf_counter()
+        with read_session_scope() as s:
+            user = _current_user(s, request)
+            library = _library_payload(s, user)
+            # Stats for library works outside the public sections: one
+            # UNION query, only when actually needed.
+            stats = public.get("_stats_by_id") or {}
+            missing = [i["id"] for i in library["items"]
+                       if i["id"] not in stats]
+            if missing:
+                stats = {**stats, **_card_stats_map(s, missing)}
+            _attach_card_stats(s, library["items"], stats=stats)
+        timings["private"] = (time.perf_counter() - private_started) * 1000
+
+    library_ids = {i["id"] for i in library["items"]}
+    _overlay_library_ids(public, library_ids,
+                         ("popular", "latest", "completed"))
+    genres = []
+    for item in library["items"]:
+        for tag in item.get("tags") or []:
+            if tag not in genres:
+                genres.append(tag)
+    for tag in public.get("genres") or []:
+        if tag not in genres:
+            genres.append(tag)
+    favorites = [i for i in library["items"] if i.get("favorite")]
+    payload = {
+        "user": library["user"],
+        "featured": public.get("featured", []),
+        "popular": public.get("popular", []),
+        "latest": public.get("latest", []),
+        "completed": public.get("completed", []),
+        "continue": library["continue"],
+        "library": library["items"][:18],
+        "favorites": favorites[:18],
+        "genres": genres[:14],
+        "catalog_total": public.get("catalog_total", 0),
+        "catalog_only_total": public.get("catalog_only_total", 0),
+        "library_manga_total": public.get("library_manga_total", 0),
+        "source_error": public.get("source_error"),
+        "cached": public.get("cached", False),
+        "stale": public.get("stale", False),
+        "refreshing": public.get("refreshing", False),
+        "message": public.get("message"),
+        "cached_at": public.get("cached_at"),
+    }
+    return _cached_json(request, payload, cache_status, timings)
+
 
 # ---------------------------------------------------------------------------
 # Rankings, ratings, discovery, latest chapters, similar, admin stats
@@ -1393,27 +1599,11 @@ def home(request: Request) -> dict:
 _RANKING_PERIODS = {"daily": 0, "weekly": 6, "all": None}  # days back, inclusive
 
 
-@app.get("/api/rankings")
-def rankings(request: Request, period: str = Query(default="daily"),
-             limit: int = Query(default=20, ge=1, le=50)) -> dict:
-    """Most-viewed manga for today / last 7 days / all time.
-
-    Falls back to the source's popular ordering (then to known manga)
-    when nothing has been viewed in the period yet; ``fallback`` says so.
-    """
-    period = (period or "daily").strip().lower()
-    if period not in _RANKING_PERIODS:
-        raise HTTPException(status_code=400,
-                            detail="الفترة يجب أن تكون daily أو weekly أو all")
+def _rankings_payload(period: str, limit: int, library_ids: set) -> dict:
+    """Rankings builder (public part is response-cached by the handler)."""
     days_back = _RANKING_PERIODS[period]
     since = None if days_back is None else _today_utc() - timedelta(days=days_back)
-    with session_scope() as s:
-        user = _current_user(s, request)
-        library_ids = (
-            set(s.scalars(select(models.UserManga.manga_id)
-                          .where(models.UserManga.user_id == user.id)))
-            if user else set()
-        )
+    with read_session_scope() as s:
         query = (
             select(models.MangaView.manga_id,
                    func.sum(models.MangaView.count).label("views"))
@@ -1448,19 +1638,25 @@ def rankings(request: Request, period: str = Query(default="daily"),
     # No views in this period yet: popular ordering from the source.
     asq.drain_fetch_metas()
     source_error = None
+    ingest_queued = False
     try:
         raw = asq.browse_ordered("views", limit=limit)
         metas = asq.drain_fetch_metas()
         for meta in metas:
             asq._record_meta(meta)
         if _should_ingest(metas):
-            pipeline.ingest_catalog_items(raw)
+            ingest_queued = pipeline.schedule_ingest_catalog_items(raw)
+            if not ingest_queued:
+                # Background worker disabled: ingest inline so the cards
+                # are genuinely known, as before.
+                pipeline.ingest_catalog_items(raw)
+                ingest_queued = True
         items = _home_items(raw, library_ids)
     except asq.AsqError as exc:
         source_error = str(exc)
         items = []
     if not items:
-        with session_scope() as s:
+        with read_session_scope() as s:
             known = _known_manga(s)
             totals = _views_map(s, [m.id for m in known])
             known.sort(key=lambda m: (totals.get(m.id, 0),
@@ -1468,7 +1664,7 @@ def rankings(request: Request, period: str = Query(default="daily"),
             counts = _chapter_count_map(s, [m.id for m in known[:limit]])
             items = [_card_from_manga(m, library_ids, counts.get(m.id, 0))
                      for m in known[:limit]]
-    with session_scope() as s:
+    with read_session_scope() as s:
         _attach_card_stats(s, items)
         known_ids = set(s.scalars(select(models.Manga.id).where(
             models.Manga.id.in_([i["id"] for i in items])))) if items else set()
@@ -1477,13 +1673,34 @@ def rankings(request: Request, period: str = Query(default="daily"),
             period_views = _views_map(s, [i["id"] for i in items], since_day=since)
     for rank, card in enumerate(items, 1):
         card["rank"] = rank
-        card.setdefault("known", card["id"] in known_ids)
+        card.setdefault("known", ingest_queued or card["id"] in known_ids)
         card["views_total"] = card.get("views", 0)
         card["views"] = period_views.get(card["id"], 0) if since is not None \
             else card["views_total"]
     return {"period": period, "items": items, "fallback": True,
             "source": "popular", "source_error": source_error, **_cache_flags()}
 
+@app.get("/api/rankings")
+def rankings(request: Request, period: str = Query(default="daily"),
+             limit: int = Query(default=20, ge=1, le=50)):
+    """Most-viewed manga for today / last 7 days / all time.
+
+    Falls back to the source's popular ordering (then to known manga)
+    when nothing has been viewed in the period yet; ``fallback`` says so.
+    The public payload is response-cached; signed-in readers only pay
+    the library-ids overlay.
+    """
+    period = (period or "daily").strip().lower()
+    if period not in _RANKING_PERIODS:
+        raise HTTPException(status_code=400,
+                            detail="الفترة يجب أن تكون daily أو weekly أو all")
+    payload, cache_status = response_cache.get_or_build(
+        f"rankings:{period}:{limit}",
+        lambda: _rankings_payload(period, limit, set()))
+    if _bearer_token(request):
+        _overlay_library_ids(payload, _library_ids_for_request(request),
+                             ("items",))
+    return _cached_json(request, payload, cache_status)
 
 def _rating_payload(session, manga_id: str, user_id: int | None) -> dict:
     summary = _rating_summary(session, manga_id, user_id)
@@ -1547,43 +1764,13 @@ _DISCOVER_SORTS = {"popular", "latest", "az", "rating"}
 _DISCOVER_SOURCE_ORDER = {"popular": "views", "latest": "latest", "az": "alphabet"}
 
 
-@app.get("/api/discover")
-def discover(request: Request,
-             genre: str = Query(default="", max_length=60),
-             status: str = Query(default="", max_length=30),
-             sort: str = Query(default="popular"),
-             year: int | None = Query(default=None, ge=1900, le=2100),
-             page: int = Query(default=1, ge=1),
-             per_page: int = Query(default=24, ge=1, le=60)) -> dict:
-    """Browse/filter manga: catalog pool plus deeper source listings.
-
-    Unfiltered popular/latest/az merge multiple source listing pages
-    (depth grows with the requested page, in cached buckets) with the
-    local pool. A genre-only filter merges the source genre archive.
-    Status/year filters only exist for pool rows with enriched metadata,
-    so those stay honestly scoped to the pool. When the fetched source
-    depth was exhausted, ``total`` is a lower bound
-    (``total_is_lower_bound``) and ``has_next`` stays true so deeper
-    pages pull more source pages on demand.
-    """
-    sort = (sort or "popular").strip().lower()
-    if sort not in _DISCOVER_SORTS:
-        raise HTTPException(status_code=400,
-                            detail="الترتيب يجب أن يكون popular أو latest أو az أو rating")
-    genre = (genre or "").strip()
-    status_norm = _STATUS_ALIASES.get((status or "").strip().lower())
-    if (status or "").strip() and status_norm is None:
-        raise HTTPException(status_code=400,
-                            detail="الحالة يجب أن تكون ongoing أو completed أو hiatus")
+def _discover_payload(genre: str, status_norm: str | None, sort: str,
+                      year: int | None, page: int, per_page: int,
+                      library_ids: set) -> dict:
+    """Discover builder; first page public part is response-cached."""
     filtered = bool(genre or status_norm or year)
 
-    with session_scope() as s:
-        user = _current_user(s, request)
-        library_ids = (
-            set(s.scalars(select(models.UserManga.manga_id)
-                          .where(models.UserManga.user_id == user.id)))
-            if user else set()
-        )
+    with read_session_scope() as s:
         known = _known_manga(s)
         genre_counts: dict[str, int] = {}
         for manga in known:
@@ -1716,7 +1903,7 @@ def discover(request: Request,
     total_pages = (total + per_page - 1) // per_page if total else 0
     start = (page - 1) * per_page
     page_items = items[start:start + per_page]
-    with session_scope() as s:
+    with read_session_scope() as s:
         _attach_card_stats(s, page_items)
         counts = _chapter_count_map(
             s, [i["id"] for i in page_items if i.get("known")])
@@ -1750,6 +1937,41 @@ def discover(request: Request,
         **_cache_flags(),
     }
 
+@app.get("/api/discover")
+def discover(request: Request,
+             genre: str = Query(default="", max_length=60),
+             status: str = Query(default="", max_length=30),
+             sort: str = Query(default="popular"),
+             year: int | None = Query(default=None, ge=1900, le=2100),
+             page: int = Query(default=1, ge=1),
+             per_page: int = Query(default=24, ge=1, le=60)):
+    """Browse/filter manga: catalog pool plus deeper source listings.
+
+    First page is response-cached (anonymous hits do no DB/source work);
+    signed-in readers overlay in_library. Deeper pages build directly.
+    """
+    sort = (sort or "popular").strip().lower()
+    if sort not in _DISCOVER_SORTS:
+        raise HTTPException(status_code=400,
+                            detail="الترتيب يجب أن يكون popular أو latest أو az أو rating")
+    genre = (genre or "").strip()
+    status_norm = _STATUS_ALIASES.get((status or "").strip().lower())
+    if (status or "").strip() and status_norm is None:
+        raise HTTPException(status_code=400,
+                            detail="الحالة يجب أن تكون ongoing أو completed أو hiatus")
+    if page == 1:
+        key = f"discover:{genre.casefold()}:{status_norm}:{sort}:{year}:{per_page}"
+        payload, cache_status = response_cache.get_or_build(
+            key, lambda: _discover_payload(
+                genre, status_norm, sort, year, page, per_page, set()))
+        if _bearer_token(request):
+            _overlay_library_ids(
+                payload, _library_ids_for_request(request), ("items",))
+        return _cached_json(request, payload, cache_status)
+    library_ids = _library_ids_for_request(request)
+    payload = _discover_payload(
+        genre, status_norm, sort, year, page, per_page, library_ids)
+    return _cached_json(request, payload, "bypass")
 
 def _time_ago_ar(dt: datetime | None) -> tuple[str | None, int | None]:
     if dt is None:
@@ -1783,25 +2005,10 @@ def _time_ago_ar(dt: datetime | None) -> tuple[str | None, int | None]:
     return unit(days // 365, "سنة", "سنتين", "سنوات", "سنة"), seconds
 
 
-@app.get("/api/latest-chapters")
-def latest_chapters(request: Request,
-                    limit: int = Query(default=30, ge=1, le=100),
-                    offset: int = Query(default=0, ge=0, le=100000)) -> dict:
-    """Newest chapters across the pool, with time-ago data + pagination.
-
-    Synced chapter rows are merged with catalog rows' latest-update info
-    (from source listings), so freshly updated works appear even before
-    anyone adds them. Catalog entries have ``chapter_id: null`` and
-    ``catalog_only: true``; opening one adds/syncs the work first.
-    ``total`` counts distinct entries under that merge rule.
-    """
-    with session_scope() as s:
-        user = _current_user(s, request)
-        library_ids = (
-            set(s.scalars(select(models.UserManga.manga_id)
-                          .where(models.UserManga.user_id == user.id)))
-            if user else set()
-        )
+def _latest_chapters_payload(limit: int, offset: int,
+                             library_ids: set) -> dict:
+    """Latest-chapters builder; first window is response-cached."""
+    with read_session_scope() as s:
         when = func.coalesce(models.Chapter.publish_at, models.Chapter.created_at)
         # Fetch enough chapter rows to fill the requested window after
         # merging; catalog pseudo-entries are bounded by the pool size.
@@ -1904,6 +2111,28 @@ def latest_chapters(request: Request,
             "has_next": offset + len(page_items) < total,
             **_catalog_counts(s),
         }
+
+@app.get("/api/latest-chapters")
+def latest_chapters(request: Request,
+                    limit: int = Query(default=30, ge=1, le=100),
+                    offset: int = Query(default=0, ge=0, le=100000)):
+    """Newest chapters across the pool, with time-ago data + pagination.
+
+    Synced chapter rows merge with catalog latest-update info. The first
+    window (offset=0) is response-cached; signed-in readers overlay
+    in_library. Catalog entries have ``chapter_id: null``.
+    """
+    if offset == 0:
+        payload, cache_status = response_cache.get_or_build(
+            f"latest:{limit}",
+            lambda: _latest_chapters_payload(limit, 0, set()))
+        if _bearer_token(request):
+            _overlay_library_ids(
+                payload, _library_ids_for_request(request), ("items",))
+        return _cached_json(request, payload, cache_status)
+    payload = _latest_chapters_payload(
+        limit, offset, _library_ids_for_request(request))
+    return _cached_json(request, payload, "bypass")
 
 @app.get("/api/manga/{manga_id}/similar")
 def similar_manga(manga_id: str, request: Request,

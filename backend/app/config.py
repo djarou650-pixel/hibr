@@ -32,6 +32,19 @@ CATALOG_INTERVAL_HOURS = max(0.25, float(os.getenv("HIBR_CATALOG_INTERVAL_HOURS"
 CATALOG_MAX_ROWS = max(100, int(os.getenv("HIBR_CATALOG_MAX_ROWS", "3000")))
 CATALOG_MAX_SOURCE_PAGE = max(4, min(200, int(os.getenv("HIBR_CATALOG_MAX_SOURCE_PAGE", "60"))))
 SOURCE_PAGE_DELAY = max(0.0, min(5.0, float(os.getenv("HIBR_SOURCE_PAGE_DELAY", "0.4"))))
+# Let the app serve its first readers before the first catalog-warming run;
+# warming is background work and must not saturate the free CPU at boot.
+CATALOG_START_DELAY_SECONDS = max(
+    0.0, min(3600.0, float(os.getenv("HIBR_CATALOG_START_DELAY_SECONDS", "180"))))
+
+# Finished public payloads (home/discover/latest/rankings) are cached in
+# memory: fresh hits do zero DB/source work, stale hits refresh in the
+# background. The stale window outlasts the 14-minute keepalive ping, which
+# also schedules a refresh, so readers should almost never pay a rebuild.
+RESPONSE_CACHE_TTL_SECONDS = max(
+    10.0, min(300.0, float(os.getenv("HIBR_RESPONSE_CACHE_TTL_SECONDS", "75"))))
+RESPONSE_CACHE_STALE_SECONDS = max(
+    60.0, min(3600.0, float(os.getenv("HIBR_RESPONSE_CACHE_STALE_SECONDS", "1200"))))
 
 # Open-source fonts bundled with the project so Arabic typesetting also works on
 # Linux hosts (e.g. Render) that do not ship the Windows fonts below.

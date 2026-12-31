@@ -149,3 +149,19 @@ def session_scope():
         raise
     finally:
         session.close()
+
+
+@contextmanager
+def read_session_scope():
+    """Read-only session in AUTOCOMMIT mode.
+
+    A normal session_scope() pays BEGIN/COMMIT round-trips even for pure
+    reads; across the Render->Neon hop each one can cost hundreds of ms.
+    Callers must not write through this session.
+    """
+    session = SessionLocal()
+    try:
+        session.connection(execution_options={"isolation_level": "AUTOCOMMIT"})
+        yield session
+    finally:
+        session.close()

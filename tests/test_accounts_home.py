@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import asq, models  # noqa: E402
+from app import asq, models, response_cache  # noqa: E402
 from app.database import Base, engine, run_migrations, session_scope  # noqa: E402
 from app.main import app  # noqa: E402
 
@@ -143,10 +143,12 @@ class AccountsHomeTests(unittest.TestCase):
         self.assertEqual(data["popular"][0]["id"], "asq:one-piece")
         self.assertTrue(data["popular"][0]["in_library"])  # claimed legacy
         self.assertTrue(data["genres"])
-        # source failure still returns a usable home
+        # source failure still returns a usable home (catalog pool fallback);
+        # clear the response cache to simulate its TTL having passed
+        response_cache.clear()
         with mock.patch.object(asq, "browse_ordered", side_effect=asq.AsqError("down")):
             data = self.client.get("/api/home").json()
-        self.assertEqual(data["popular"], [])
+        self.assertEqual([i["id"] for i in data["popular"]], ["asq:one-piece"])
         self.assertTrue(data["source_error"])
 
 

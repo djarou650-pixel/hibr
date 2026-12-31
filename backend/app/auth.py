@@ -103,17 +103,17 @@ def is_admin(session, user: models.User | None, environ=None) -> bool:
 def user_for_token(session, token: str | None) -> models.User | None:
     if not token:
         return None
-    row = session.scalar(
-        select(models.UserSession).where(models.UserSession.token_hash == _token_hash(token.strip()))
+    # One joined query (was session row + lazy user = two Neon round-trips
+    # on every authenticated request). A banned account's token resolves
+    # to nobody, even if a session row somehow survived revocation.
+    return session.scalar(
+        select(models.User)
+        .join(models.UserSession,
+              models.UserSession.user_id == models.User.id)
+        .where(models.UserSession.token_hash == _token_hash(token.strip()),
+               models.UserSession.expires_at > models.utcnow(),
+               models.User.is_banned == False)  # noqa: E712
     )
-    if row is None or row.expires_at <= models.utcnow():
-        return None
-    user = session.get(models.User, row.user_id)
-    # A banned account's token resolves to nobody, even if a session row
-    # somehow survived the revocation done at ban time.
-    if user is None or user.is_banned:
-        return None
-    return user
 
 
 def revoke_token(session, token: str | None) -> None:
@@ -134,6 +134,8 @@ def claim_legacy_library(session, user: models.User) -> int:
     """
     claimed = 0
     for manga in session.scalars(select(models.Manga)):
+        if getattr(manga, "catalog_only", False):
+            continue  # catalog pool is not anyone's library
         session.add(models.UserManga(user_id=user.id, manga_id=manga.id, status="reading"))
         claimed += 1
     for ch in session.scalars(

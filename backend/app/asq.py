@@ -170,6 +170,12 @@ def clear_cache() -> None:
     with _refresh_lock:
         _refresh_cooldown.clear()
     _persistent_clear()
+    try:
+        from . import response_cache
+
+        response_cache.clear()
+    except Exception:  # noqa: BLE001 - cache clearing must not fail callers
+        logger.warning("response cache clear failed", exc_info=True)
 
 
 # --- persistent cache (DB) + stale-if-error ---------------------------------
@@ -288,6 +294,9 @@ def _catalog_has_rows() -> bool:
 
 def _run_refresh(kind: str, key: str, mem_ttl: float, fetch) -> None:
     try:
+        # Yield briefly: the request that served the stale copy should
+        # finish before this refresh starts competing for CPU/DB.
+        time.sleep(0.25)
         result = fetch()
         if isinstance(result, tuple):
             payload, cacheable = result
