@@ -78,6 +78,10 @@ def run_migrations() -> None:
         # Metadata enrichment (source_cache is a new table, made by create_all).
         ("manga", "author", "VARCHAR"),
         ("manga", "artist", "VARCHAR"),
+        # Catalog warming (listing-ingested rows; see models.Manga).
+        ("manga", "catalog_only", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("manga", "latest_chapter_number", "VARCHAR"),
+        ("manga", "catalog_seen_at", "DATETIME"),
     ]
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())
@@ -115,6 +119,8 @@ def run_migrations() -> None:
         # databases where it was created without the unique/index columns.
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_push_subscriptions_endpoint ON push_subscriptions (endpoint)",
         "CREATE INDEX IF NOT EXISTS ix_push_subscriptions_user ON push_subscriptions (user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_manga_catalog_only ON manga (catalog_only)",
+        "CREATE INDEX IF NOT EXISTS ix_manga_last_new_chapter ON manga (last_new_chapter_at)",
     ):
         try:
             with engine.begin() as conn:

@@ -343,7 +343,10 @@ def _serialize_manga_brief(manga: models.Manga) -> dict:
         "title": manga.title,
         "title_ar": manga.title_ar,
         "source": pipeline._manga_source(manga),
-        "cover_url": f"/api/covers/{manga.id}" if manga.cover_file else None,
+        "cover_url": f"/api/covers/{manga.id}"
+        if (manga.cover_file or manga.cover_remote) else None,
+        "catalog_only": bool(getattr(manga, "catalog_only", False)),
+        "latest_chapter_number": getattr(manga, "latest_chapter_number", None),
         "year": manga.year,
         "status": manga.status,
         "author": getattr(manga, "author", None),
@@ -462,9 +465,18 @@ def _chapter_count_map(session, manga_ids) -> dict[str, int]:
 
 
 def _known_manga(session) -> list[models.Manga]:
-    """Every manga row we know about (added/synced at least once), asq only."""
+    """Every manga row we know about (library + catalog pool), asq only."""
     return [m for m in session.scalars(select(models.Manga))
             if pipeline._manga_source(m) == "asq"]
+
+
+def _catalog_counts(session) -> dict:
+    total = int(session.scalar(select(func.count()).select_from(models.Manga)) or 0)
+    catalog = int(session.scalar(
+        select(func.count()).select_from(models.Manga)
+        .where(models.Manga.catalog_only == True)) or 0)  # noqa: E712
+    return {"catalog_total": total, "catalog_only_total": catalog,
+            "library_manga_total": total - catalog}
 
 
 def _card_from_manga(manga: models.Manga, library_ids: set,
@@ -973,26 +985,64 @@ def auth_reset_password(body: ResetPasswordBody) -> dict:
 
 
 @app.get("/api/search")
-def search(request: Request, q: str = Query(default="", max_length=120), source: str = Query(default="asq")) -> dict:
-    """Arabic source only (the `source` parameter is kept for old clients)."""
+def search(request: Request, q: str = Query(default="", max_length=120),
+           source: str = Query(default="asq"),
+           limit: int = Query(default=40, ge=1, le=80)) -> dict:
+    """Arabic source only (the `source` parameter is kept for old clients).
+
+    Source results (with spelling variants) are merged with matches from
+    the local catalog pool, and fetched cards are ingested into the pool.
+    ``total`` is the number of distinct works returned (honest count of
+    this result set, not a claim about the whole source).
+    """
+    query = q.strip()
     asq.drain_fetch_metas()
+    source_error = None
     try:
-        results = asq.search(q.strip(), limit=20) if q.strip() else asq.browse(limit=20)
+        results = asq.search(query, limit=limit) if query else asq.browse(limit=42)
     except asq.AsqError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if not query:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        results, source_error = [], str(exc)
     flags = _cache_flags()
+    if results:
+        pipeline.ingest_catalog_items(results)
     with session_scope() as s:
         user = _current_user(s, request)
         ids = (
             set(s.scalars(select(models.UserManga.manga_id).where(models.UserManga.user_id == user.id)))
             if user else set()
         )
+        counts = _catalog_counts(s)
+        if query and len(results) < limit:
+            # Local pool matches (title / Arabic title / tags), so works
+            # already catalogued are findable even if the source search
+            # spelling missed them.
+            needle = query.casefold()
+            seen_ids = {r["id"] for r in results}
+            local = []
+            for manga in _known_manga(s):
+                if manga.id in seen_ids:
+                    continue
+                haystacks = [manga.title or "", manga.title_ar or "",
+                             " ".join(_parse_tags(manga.tags))]
+                if any(needle in h.casefold() for h in haystacks):
+                    card = _card_from_manga(manga, ids)
+                    card["cover_remote"] = manga.cover_remote
+                    local.append(card)
+            local.sort(key=lambda c: (c["id"] not in ids,
+                                      (c.get("title") or "").casefold()))
+            results = results + local[:limit - len(results)]
+        _attach_card_stats(s, results)
+    if source_error and not results:
+        raise HTTPException(status_code=502, detail=source_error)
     for item in results:
         item["in_library"] = item["id"] in ids
         item["source"] = "asq"
-        item["cover_url"] = f"/api/covers/{item['id']}" if item.get("cover_remote") else None
-    return {"results": results, "source": "asq", **flags}
-
+        if item.get("cover_remote"):
+            item["cover_url"] = f"/api/covers/{item['id']}"
+    return {"results": results, "total": len(results), "source": "asq",
+            "source_error": source_error, **counts, **flags}
 
 @app.post("/api/library")
 def add_library(body: AddLibraryBody, request: Request) -> dict:
@@ -1183,6 +1233,14 @@ def home(request: Request) -> dict:
             for tag in item.get("tags") or []:
                 if tag not in genres:
                     genres.append(tag)
+        tag_counts: dict[str, int] = {}
+        for manga in _known_manga(s):
+            for tag in _parse_tags(manga.tags):
+                tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        for tag, _n in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            if tag not in genres:
+                genres.append(tag)
+        counts = _catalog_counts(s)
         # Completed section comes from known manga (no extra source call).
         completed_rows = [m for m in _known_manga(s) if m.status == "completed"]
         completed_views = _views_map(s, [m.id for m in completed_rows])
@@ -1201,16 +1259,47 @@ def home(request: Request) -> dict:
     popular, latest, source_error = [], [], None
     asq.drain_fetch_metas()
     try:
-        popular = _home_items(asq.browse_ordered("views", limit=18), library_ids)
+        popular_raw = asq.browse_ordered("views", limit=36)
+        pipeline.ingest_catalog_items(popular_raw)
+        popular = _home_items(popular_raw, library_ids)
     except asq.AsqError as exc:
         source_error = str(exc)
     try:
-        latest = _home_items(asq.browse_ordered("latest", limit=18), library_ids)
+        latest_raw = asq.browse_ordered("latest", limit=36)
+        pipeline.ingest_catalog_items(latest_raw)
+        latest = _home_items(latest_raw, library_ids)
     except asq.AsqError as exc:
         source_error = source_error or str(exc)
     if not popular:
         popular = latest
     with session_scope() as s:
+        if not popular or not latest:
+            # Source down with no cached listing: serve the catalog pool
+            # instead of empty sections (stale-if-error at pool level).
+            pool = _known_manga(s)
+            pool_views = _views_map(s, [m.id for m in pool])
+            pool_counts = _chapter_count_map(s, [m.id for m in pool])
+            if not popular:
+                ranked = sorted(
+                    pool,
+                    key=lambda m: (pool_views.get(m.id, 0),
+                                   m.catalog_seen_at or m.added_at
+                                   or datetime.min),
+                    reverse=True)[:36]
+                popular = [_card_from_manga(m, library_ids,
+                                            pool_counts.get(m.id, 0))
+                           for m in ranked]
+            if not latest:
+                recent = sorted(
+                    pool,
+                    key=lambda m: (m.last_new_chapter_at
+                                   or m.catalog_seen_at or m.added_at
+                                   or datetime.min),
+                    reverse=True)[:36]
+                latest = [_card_from_manga(m, library_ids,
+                                           pool_counts.get(m.id, 0))
+                          for m in recent]
+            counts = _catalog_counts(s)
         _attach_card_stats(s, popular)
         _attach_card_stats(s, latest)
     favorites = [i for i in library["items"] if i.get("favorite")]
@@ -1224,6 +1313,7 @@ def home(request: Request) -> dict:
         "library": library["items"][:18],
         "favorites": favorites[:18],
         "genres": (genres + [g for g in _GENRE_CHIPS if g not in genres])[:14],
+        **counts,
         "source_error": source_error,
         **_cache_flags(),
     }
@@ -1292,7 +1382,9 @@ def rankings(request: Request, period: str = Query(default="daily"),
     asq.drain_fetch_metas()
     source_error = None
     try:
-        items = _home_items(asq.browse_ordered("views", limit=limit), library_ids)
+        raw = asq.browse_ordered("views", limit=limit)
+        pipeline.ingest_catalog_items(raw)
+        items = _home_items(raw, library_ids)
     except asq.AsqError as exc:
         source_error = str(exc)
         items = []
@@ -1392,13 +1484,16 @@ def discover(request: Request,
              year: int | None = Query(default=None, ge=1900, le=2100),
              page: int = Query(default=1, ge=1),
              per_page: int = Query(default=24, ge=1, le=60)) -> dict:
-    """Browse/filter manga: known manga plus the source's browse list.
+    """Browse/filter manga: catalog pool plus deeper source listings.
 
-    Genre/status/year filters only exist for known manga (the source
-    browse cards carry no such metadata), so a filtered request is
-    honestly scoped to known manga; unfiltered popular/latest/az merge
-    the source ordering with known cards. Pagination totals are exact
-    for the merged list being paged.
+    Unfiltered popular/latest/az merge multiple source listing pages
+    (depth grows with the requested page, in cached buckets) with the
+    local pool. A genre-only filter merges the source genre archive.
+    Status/year filters only exist for pool rows with enriched metadata,
+    so those stay honestly scoped to the pool. When the fetched source
+    depth was exhausted, ``total`` is a lower bound
+    (``total_is_lower_bound``) and ``has_next`` stays true so deeper
+    pages pull more source pages on demand.
     """
     sort = (sort or "popular").strip().lower()
     if sort not in _DISCOVER_SORTS:
@@ -1450,15 +1545,31 @@ def discover(request: Request,
                 select(models.UserManga.manga_id, func.count(models.UserManga.id))
                 .group_by(models.UserManga.manga_id))
         }
+        catalog_counts = _catalog_counts(s)
 
     source_items: list[dict] = []
     source_error = None
-    if not filtered and sort in _DISCOVER_SOURCE_ORDER:
+    source_depth = 0
+    source_may_have_more = False
+    genre_only = bool(genre and not status_norm and not year)
+    if sort in _DISCOVER_SOURCE_ORDER and (not filtered or genre_only):
+        # Depth buckets (84/168/252/336/420) so paging reuses one cached
+        # fetch instead of storming the source with a new limit per page.
+        needed = page * per_page + asq.SOURCE_PAGE_SIZE * 2
+        source_depth = min(420, max(84, -(-needed // 84) * 84))
         asq.drain_fetch_metas()
         try:
-            source_items = _home_items(
-                asq.browse_ordered(_DISCOVER_SOURCE_ORDER[sort], limit=60),
-                library_ids)
+            if genre_only:
+                raw_items = asq.browse_genre(
+                    genre, order=_DISCOVER_SOURCE_ORDER[sort],
+                    limit=source_depth)
+            else:
+                raw_items = asq.browse_ordered(
+                    _DISCOVER_SOURCE_ORDER[sort], limit=source_depth)
+            pipeline.ingest_catalog_items(
+                raw_items, genre=genre if genre_only else None)
+            source_may_have_more = len(raw_items) >= source_depth
+            source_items = _home_items(raw_items, library_ids)
         except asq.AsqError as exc:
             source_error = str(exc)
 
@@ -1488,7 +1599,7 @@ def discover(request: Request,
         items = sorted(items + rest, key=title_key)
     elif sort == "rating":
         items = sorted(
-            rest,
+            rest + [i for i in items if i["id"] not in cards],
             key=lambda c: (c.get("rating_average") is not None,
                            c.get("rating_average") or 0,
                            c.get("rating_count") or 0,
@@ -1518,21 +1629,27 @@ def discover(request: Request,
 
     with session_scope() as s:
         _attach_card_stats(s, [i for i in items if not i.get("known")])
+        catalog_counts = _catalog_counts(s)  # after opportunistic ingest
 
     total = len(items)
     total_pages = (total + per_page - 1) // per_page if total else 0
     start = (page - 1) * per_page
+    lower_bound = bool(source_may_have_more)
     return {
         "items": items[start:start + per_page],
         "page": page,
         "per_page": per_page,
         "total": total,
+        "total_is_lower_bound": lower_bound,
         "total_pages": total_pages,
-        "has_next": page < total_pages,
+        "has_next": page < total_pages or (lower_bound and page >= total_pages
+                                           and total > 0),
         "has_prev": page > 1 and total_pages > 0,
         "sort": sort,
         "filters": {"genre": genre or None, "status": status_norm, "year": year},
-        "scope": "known" if filtered or sort == "rating" else "known+source",
+        "scope": "known+source" if source_items else "known",
+        "source_depth": source_depth,
+        **catalog_counts,
         "genres": [{"name": name, "count": n} for name, n in
                    sorted(genre_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
         "genre_names": sorted(genre_counts, key=lambda g: (-genre_counts[g], g)),
@@ -1579,8 +1696,16 @@ def _time_ago_ar(dt: datetime | None) -> tuple[str | None, int | None]:
 
 @app.get("/api/latest-chapters")
 def latest_chapters(request: Request,
-                    limit: int = Query(default=30, ge=1, le=100)) -> dict:
-    """Newest chapters across known manga, with time-ago data."""
+                    limit: int = Query(default=30, ge=1, le=100),
+                    offset: int = Query(default=0, ge=0, le=100000)) -> dict:
+    """Newest chapters across the pool, with time-ago data + pagination.
+
+    Synced chapter rows are merged with catalog rows' latest-update info
+    (from source listings), so freshly updated works appear even before
+    anyone adds them. Catalog entries have ``chapter_id: null`` and
+    ``catalog_only: true``; opening one adds/syncs the work first.
+    ``total`` counts distinct entries under that merge rule.
+    """
     with session_scope() as s:
         user = _current_user(s, request)
         library_ids = (
@@ -1589,38 +1714,87 @@ def latest_chapters(request: Request,
             if user else set()
         )
         when = func.coalesce(models.Chapter.publish_at, models.Chapter.created_at)
+        # Fetch enough chapter rows to fill the requested window after
+        # merging; catalog pseudo-entries are bounded by the pool size.
+        fetch_n = offset + limit + 200
         rows = list(s.execute(
             select(models.Chapter, models.Manga)
             .join(models.Manga, models.Manga.id == models.Chapter.manga_id)
             .order_by(when.desc(), models.Chapter.id.desc())
-            .limit(limit * 2)  # headroom to drop non-asq rows below
+            .limit(fetch_n * 2)  # headroom to drop non-asq rows below
         ))
-        items = []
+        entries: list[tuple[datetime, dict]] = []
+        represented: set[tuple[str, str]] = set()
+        chapter_total = 0
         for chapter, manga in rows:
             if pipeline._manga_source(manga) != "asq":
                 continue
-            stamp = chapter.publish_at or chapter.created_at
+            chapter_total += 1
+            represented.add((manga.id, str(chapter.number)))
+            stamp = chapter.publish_at or chapter.created_at or datetime.min
             time_ago, seconds_ago = _time_ago_ar(stamp)
-            items.append({
+            entries.append((stamp, {
                 "chapter_id": chapter.id,
                 "manga_id": manga.id,
                 "manga_title": manga.title,
                 "manga_title_ar": manga.title_ar,
-                "cover_url": f"/api/covers/{manga.id}" if manga.cover_file else None,
+                "cover_url": f"/api/covers/{manga.id}"
+                if (manga.cover_file or manga.cover_remote) else None,
                 "number": chapter.number,
                 "title": chapter.title,
                 "is_new": bool(chapter.is_new),
                 "in_library": manga.id in library_ids,
+                "catalog_only": False,
                 "publish_at": _iso(chapter.publish_at),
                 "created_at": _iso(chapter.created_at),
                 "timestamp": _iso(stamp),
                 "time_ago": time_ago,
                 "seconds_ago": seconds_ago,
-            })
-            if len(items) >= limit:
-                break
-        return {"items": items, "total": len(items)}
-
+            }))
+        catalog_entries = 0
+        for manga in _known_manga(s):
+            if not getattr(manga, "catalog_only", False):
+                continue
+            if not manga.latest_chapter_number or not manga.last_new_chapter_at:
+                continue
+            if (manga.id, str(manga.latest_chapter_number)) in represented:
+                continue
+            catalog_entries += 1
+            stamp = manga.last_new_chapter_at
+            time_ago, seconds_ago = _time_ago_ar(stamp)
+            entries.append((stamp, {
+                "chapter_id": None,
+                "manga_id": manga.id,
+                "manga_title": manga.title,
+                "manga_title_ar": manga.title_ar,
+                "cover_url": f"/api/covers/{manga.id}"
+                if (manga.cover_file or manga.cover_remote) else None,
+                "number": manga.latest_chapter_number,
+                "title": None,
+                "is_new": False,
+                "in_library": manga.id in library_ids,
+                "catalog_only": True,
+                "publish_at": _iso(stamp),
+                "created_at": _iso(manga.catalog_seen_at),
+                "timestamp": _iso(stamp),
+                "time_ago": time_ago,
+                "seconds_ago": seconds_ago,
+            }))
+        entries.sort(key=lambda pair: pair[0], reverse=True)
+        chapter_count = int(s.scalar(
+            select(func.count()).select_from(models.Chapter)) or 0)
+        total = max(len(entries), chapter_count + catalog_entries)
+        total_lower = chapter_count > chapter_total
+        page_items = [item for _stamp, item in entries[offset:offset + limit]]
+        return {
+            "items": page_items,
+            "total": total,
+            "total_is_lower_bound": total_lower,
+            "limit": limit,
+            "offset": offset,
+            "has_next": offset + len(page_items) < total,
+            **_catalog_counts(s),
+        }
 
 @app.get("/api/manga/{manga_id}/similar")
 def similar_manga(manga_id: str, request: Request,
@@ -1669,8 +1843,9 @@ def similar_manga(manga_id: str, request: Request,
     if len(items) < limit:
         asq.drain_fetch_metas()
         try:
-            extra = _home_items(asq.browse_ordered("views", limit=limit),
-                                library_ids)
+            raw_extra = asq.browse_ordered("views", limit=limit)
+            pipeline.ingest_catalog_items(raw_extra)
+            extra = _home_items(raw_extra, library_ids)
         except asq.AsqError:
             extra = []
         seen = {i["id"] for i in items} | {manga_id}
@@ -1734,6 +1909,10 @@ def admin_stats(request: Request) -> dict:
             "users_email_verified": count(
                 models.User, models.User.email_verified == True),  # noqa: E712
             "manga": count(models.Manga),
+            "catalog_manga": count(
+                models.Manga, models.Manga.catalog_only == True),  # noqa: E712
+            "library_manga": count(
+                models.Manga, models.Manga.catalog_only == False),  # noqa: E712
             "chapters": count(models.Chapter),
             "comments": count(models.Comment),
             "reports": count(models.CommentReport),
@@ -1750,6 +1929,16 @@ def admin_stats(request: Request) -> dict:
             "views_week": views_week,
             "top_manga": top_manga,
         }
+
+
+@app.post("/api/admin/catalog/warm")
+def admin_catalog_warm(request: Request,
+                       pages: int = Query(default=4, ge=1, le=12),
+                       enrich: int = Query(default=8, ge=0, le=40)) -> dict:
+    """Run one bounded catalog-warming chunk now (admin only)."""
+    with session_scope() as s:
+        _require_admin(s, request)
+    return pipeline.catalog_warm_once(pages=pages, enrich=enrich)
 
 
 @app.get("/api/library/{manga_id}")

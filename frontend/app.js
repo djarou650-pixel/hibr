@@ -1880,6 +1880,11 @@ function renderHomeSections() {
   const carousel = buildHeroCarousel(featuredItems);
   if (carousel) wrap.append(carousel);
   wrap.append(homeQuickLinks());
+  if (Number(home.catalog_total) > 0) {
+    wrap.append(el('p', { class: 'modal-note catalog-count', role: 'status' },
+      `في كتالوج حِبْر ${home.catalog_total} عملًا مترجمًا — `,
+      el('a', { href: '#/discover' }, 'تصفحها كلها')));
+  }
   if (!state.user) {
     wrap.append(el('section', { class: 'account-cta' },
       el('div', {}, el('h3', {}, 'أنشئ حسابك مجانًا'),
@@ -2547,6 +2552,13 @@ function buildDetailView(d) {
       } catch (err) { toast(err.message, 'error'); }
     } }, d.favorite ? '★ في المفضلة' : '☆ أضف للمفضلة');
   const syncBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => syncNow(syncBtn) }, icon('sync'), 'مزامنة الآن');
+  const addBtn = !d.in_library ? el('button', {
+    class: 'btn btn-primary btn-lg', type: 'button',
+    onclick: async () => {
+      await addManga({ id: d.id, title: d.title, title_ar: d.title_ar, source: d.source });
+      if (state.route.name === 'manga' && state.route.id === d.id) renderDetailView();
+    },
+  }, icon('plus'), d.catalog_only ? 'أضف إلى مكتبتي واجلب الفصول' : 'أضف إلى مكتبتي') : null;
   const delBtn = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', onclick: () => removeFromDetail(d) }, icon('trash'), 'إزالة');
   const untranslated = Number(d.stats.untranslated) || 0;
   const bulkBtn = el('button', {
@@ -2611,6 +2623,7 @@ function buildDetailView(d) {
           d.stats.translating > 0 ? el('span', { class: 'stat' }, el('b', {}, String(d.stats.translating)), 'قيد الترجمة') : null
         ),
         el('div', { class: 'detail-actions' },
+          addBtn,
           startBtn,
           statusSelect, favBtn,
           syncBtn,
@@ -2641,7 +2654,7 @@ function buildDetailView(d) {
       el('div', { class: 'empty-art' }, '…'),
       el('h3', {}, 'لا توجد فصول متاحة بعد'),
       el('p', {}, isArabicSource
-        ? 'لم نعثر على فصول منشورة لهذا العمل حتى الآن. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.'
+        ? (d.catalog_only ? 'هذا العمل في الكتالوج ولم تُجلب فصوله بعد. اضغط «أضف إلى مكتبتي واجلب الفصول».' : 'لم نعثر على فصول منشورة لهذا العمل حتى الآن. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.')
         : 'لا توجد فصول عربية لهذا العمل بعد. اضغط «مزامنة الآن» لاحقًا.')
     ));
     view.append(buildSimilarSection(d));
@@ -4993,10 +5006,41 @@ function renderDiscoverView() {
       pageBtn(filters.page + 1, 'التالي', { nav: true, disabled: filters.page >= totalPages, aria: 'الصفحة التالية' }));
   };
 
-  async function load() {
+  let gridEl = null;
+  let loadedIds = new Set();
+  let hasNextPage = false;
+  let loadingPage = false;
+  const loadMoreWrap = el('div', { class: 'load-more-wrap' });
+  const sentinel = el('div', { class: 'load-sentinel', 'aria-hidden': 'true' });
+  const renderLoadMore = () => {
+    loadMoreWrap.replaceChildren(hasNextPage
+      ? el('button', {
+          class: 'btn btn-ghost', type: 'button', disabled: loadingPage,
+          onclick: () => { filters.page += 1; load(true); },
+        }, loadingPage ? 'جارٍ التحميل…' : 'عرض المزيد من الأعمال')
+      : null);
+  };
+  if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting) && hasNextPage && !loadingPage
+          && state.route.name === 'discover') {
+        filters.page += 1;
+        load(true);
+      }
+    }, { rootMargin: '600px' });
+    observer.observe(sentinel);
+  }
+
+  async function load(append = false) {
     const mine = ++seq;
+    loadingPage = true;
+    renderLoadMore();
     syncHash();
-    resultsRegion.replaceChildren(skeletonGrid(12));
+    if (!append || !gridEl) {
+      loadedIds = new Set();
+      gridEl = null;
+      resultsRegion.replaceChildren(skeletonGrid(12));
+    }
     const q = new URLSearchParams();
     if (filters.genre) q.set('genre', filters.genre);
     if (filters.status) q.set('status', filters.status);
@@ -5005,12 +5049,20 @@ function renderDiscoverView() {
     q.set('page', String(filters.page));
     const { data, error } = await apiSafe(`/discover?${q}`);
     if (mine !== seq || state.route.name !== 'discover') return;
+    loadingPage = false;
     if (error) {
+      hasNextPage = false;
+      renderLoadMore();
+      if (append && gridEl) {
+        toast('تعذّر تحميل المزيد حاليًا، حاول مرة أخرى.', 'error');
+        filters.page = Math.max(1, filters.page - 1);
+        return;
+      }
       resultsRegion.replaceChildren(emptyState(
         'الاكتشاف غير متاح بعد',
         'تعذّر جلب قائمة الأعمال حاليًا. جرّب البحث من الصفحة الرئيسية أو أعد المحاولة بعد قليل.',
         el('div', { class: 'detail-actions', style: { justifyContent: 'center' } },
-          el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: load },
+          el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => load() },
             icon('sync'), 'إعادة المحاولة'),
           el('a', { class: 'btn btn-ghost btn-sm', href: '#/' }, icon('search'), 'البحث في الرئيسية'))));
       return;
@@ -5033,7 +5085,9 @@ function renderDiscoverView() {
       yearSelect.value = currentYear;
     }
     const items = asItems(data);
-    if (!items.length) {
+    if (!items.length && !append) {
+      hasNextPage = false;
+      renderLoadMore();
       resultsRegion.replaceChildren(emptyState(
         'لا توجد أعمال مطابقة',
         'جرّب تخفيف الفلاتر أو اختيار تصنيف آخر.',
@@ -5043,13 +5097,24 @@ function renderDiscoverView() {
     }
     const total = asTotalCount(data, items);
     const totalPages = asTotalPages(data, items, filters.page);
-    const grid = el('div', { class: 'manga-grid' });
-    for (const raw of items) grid.append(mangaCardGeneric(raw));
+    hasNextPage = Boolean(data.has_next) || filters.page < totalPages;
+    if (!items.length) hasNextPage = false;
+    if (!gridEl) gridEl = el('div', { class: 'manga-grid' });
+    for (const raw of items) {
+      const id = String(normalizeManga(raw).id);
+      if (loadedIds.has(id)) continue;
+      loadedIds.add(id);
+      gridEl.append(mangaCardGeneric(raw));
+    }
+    const lower = data.total_is_lower_bound ? 'على الأقل ' : '';
+    const catalogNote = Number(data.catalog_total) > 0
+      ? ` · في الكتالوج ${data.catalog_total} عملًا` : '';
     resultsRegion.replaceChildren(
       el('p', { class: 'modal-note', role: 'status' },
-        `${total} عملًا${filters.genre ? ` في تصنيف «${filters.genre}»` : ''} · الصفحة ${filters.page} من ${totalPages}`),
-      grid,
+        `${lower}${total} عملًا${filters.genre ? ` في تصنيف «${filters.genre}»` : ''} · الصفحة ${filters.page} من ${totalPages}${catalogNote}`),
+      gridEl,
       pagination(totalPages));
+    renderLoadMore();
   }
 
   function resetFilters() {
@@ -5090,7 +5155,9 @@ function renderDiscoverView() {
       el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: resetFilters },
         icon('x'), 'إلغاء الفلاتر')),
     genreChips,
-    resultsRegion);
+    resultsRegion,
+    loadMoreWrap,
+    sentinel);
   app.replaceChildren(view);
   load();
 }
@@ -5132,7 +5199,7 @@ function renderRankingsView() {
   async function load() {
     const mine = ++seq;
     region.replaceChildren(skeletonRows(8));
-    const { data, error } = await apiSafe(`/rankings?period=${encodeURIComponent(period)}`);
+    const { data, error } = await apiSafe(`/rankings?period=${encodeURIComponent(period)}&limit=50`);
     if (mine !== seq || state.route.name !== 'rankings') return;
     const items = error ? [] : asItems(data);
     if (error || !items.length) {
@@ -5214,27 +5281,67 @@ function renderLatestView() {
   document.title = 'أحدث الفصول — حِبْر';
   const app = document.getElementById('app');
   const region = el('div', {}, skeletonRows(8));
+  const loadMoreWrap = el('div', { class: 'load-more-wrap' });
+  const sentinel = el('div', { class: 'load-sentinel', 'aria-hidden': 'true' });
   let seq = 0;
+  let offset = 0;
+  let hasNext = false;
+  let loading = false;
+  let listEl = null;
+  const PAGE = 40;
 
-  async function load() {
+  const renderLoadMore = () => {
+    loadMoreWrap.replaceChildren(hasNext
+      ? el('button', {
+          class: 'btn btn-ghost', type: 'button', disabled: loading,
+          onclick: () => load(true),
+        }, loading ? 'جارٍ التحميل…' : 'عرض فصول أقدم')
+      : null);
+  };
+  if ('IntersectionObserver' in window) {
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting) && hasNext && !loading
+          && state.route.name === 'latest') load(true);
+    }, { rootMargin: '600px' });
+    observer.observe(sentinel);
+  }
+
+  async function load(append = false) {
     const mine = ++seq;
-    region.replaceChildren(skeletonRows(8));
-    const { data, error } = await apiSafe('/latest-chapters');
+    loading = true;
+    renderLoadMore();
+    if (!append) {
+      offset = 0;
+      listEl = null;
+      region.replaceChildren(skeletonRows(8));
+    }
+    const { data, error } = await apiSafe(
+      `/latest-chapters?limit=${PAGE}&offset=${offset}`);
     if (mine !== seq || state.route.name !== 'latest') return;
+    loading = false;
     const items = error ? [] : asItems(data);
-    if (error || !items.length) {
+    if ((error || !items.length) && !append) {
+      hasNext = false;
+      renderLoadMore();
       region.replaceChildren(emptyState(
         'لا توجد فصول حديثة بعد',
         error
           ? 'قائمة أحدث الفصول غير متاحة حاليًا. جرّب تحديث الصفحة بعد قليل.'
           : 'لم تنزل فصول جديدة مؤخرًا. تابع أعمالك المفضلة لتصلك إشعاراتها.',
         el('div', { class: 'detail-actions', style: { justifyContent: 'center' } },
-          el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: load },
+          el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => load() },
             icon('sync'), 'إعادة المحاولة'),
           el('a', { class: 'btn btn-ghost btn-sm', href: '#/discover' }, icon('compass'), 'اكتشف الأعمال'))));
       return;
     }
-    const list = el('div', { class: 'rank-list latest-list' });
+    if (error) {
+      toast('تعذّر تحميل المزيد حاليًا، حاول مرة أخرى.', 'error');
+      renderLoadMore();
+      return;
+    }
+    hasNext = Boolean(data.has_next);
+    offset += items.length;
+    if (!listEl) listEl = el('div', { class: 'rank-list latest-list' });
     for (const raw of items) {
       const manga = normalizeManga(raw);
       const chapterId = raw.chapter_id ?? (raw.chapter && raw.chapter.id) ?? null;
@@ -5245,7 +5352,7 @@ function renderLatestView() {
       const ago = raw.time_ago || timeAgo(when);
       const href = chapterId != null ? `#/read/${chapterId}`
         : (manga.id !== '' && manga.id != null ? `#/manga/${encodeURIComponent(manga.id)}` : '#/discover');
-      list.append(el('a', { class: 'rank-item latest-item', href,
+      listEl.append(el('a', { class: 'rank-item latest-item', href,
         'aria-label': `${displayTitle(manga)} — الفصل ${number}${ago ? `، ${ago}` : ''}` },
         el('div', { class: 'continue-cover' }, coverNode(manga)),
         el('div', { class: 'continue-info' },
@@ -5255,17 +5362,25 @@ function renderLatestView() {
           el('div', { class: 'continue-meta rank-meta' },
             ago ? el('span', { title: fmtDate(when) }, icon('clock'), ` ${ago}`) : null,
             raw.group_name ? el('span', {}, ` · ${raw.group_name}`) : null)),
-        el('span', { class: 'btn btn-primary btn-sm', 'aria-hidden': 'true' }, icon('book'), 'اقرأ')));
+        el('span', { class: 'btn btn-primary btn-sm', 'aria-hidden': 'true' },
+          icon('book'), chapterId != null ? 'اقرأ' : 'افتح')));
     }
-    region.replaceChildren(list);
+    const totalNote = Number(data.total) > 0
+      ? el('p', { class: 'modal-note', role: 'status' },
+          `${data.total_is_lower_bound ? 'على الأقل ' : ''}${data.total} تحديثًا في القائمة`)
+      : null;
+    region.replaceChildren(totalNote, listEl);
+    renderLoadMore();
   }
 
   app.replaceChildren(el('div', { class: 'view' },
     el('div', { class: 'section-head' },
       el('h1', { class: 'section-title' }, icon('clock'), 'أحدث الفصول'),
       el('button', { class: 'btn btn-ghost btn-sm', type: 'button', 'aria-label': 'تحديث أحدث الفصول',
-        onclick: load }, icon('sync'), 'تحديث')),
-    region));
+        onclick: () => load() }, icon('sync'), 'تحديث')),
+    region,
+    loadMoreWrap,
+    sentinel));
   load();
 }
 

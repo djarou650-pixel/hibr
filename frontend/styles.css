@@ -3653,3 +3653,10 @@ img, video, svg { max-width: 100%; }
   min-width: 44px; min-height: 44px; background: none; border: none; cursor: pointer; font-size: 18px; }
 .auth-remember { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; }
 .auth-remember-box { width: 20px; height: 20px; }
+
+/* Catalog expansion: load-more + counts (same drawn identity) */
+.load-more-wrap{display:flex;justify-content:center;padding:18px 0 8px}
+.load-more-wrap .btn{min-height:44px;padding-inline:22px}
+.load-sentinel{height:1px}
+.catalog-count{text-align:center;margin:6px 0 2px}
+.catalog-count a{color:var(--accent,#c4452d);font-weight:700}

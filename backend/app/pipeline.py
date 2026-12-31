@@ -22,6 +22,12 @@ from sqlalchemy import delete, func, select
 
 from . import asq, blobstore, glossary, mailer, models, push
 from .config import (
+    CATALOG_ENABLED,
+    CATALOG_ENRICH_PER_RUN,
+    CATALOG_INTERVAL_HOURS,
+    CATALOG_MAX_ROWS,
+    CATALOG_MAX_SOURCE_PAGE,
+    CATALOG_PAGES_PER_RUN,
     CHAPTERS_DIR,
     COVERS_DIR,
     DEFAULT_FONT_KEY,
@@ -29,6 +35,7 @@ from .config import (
     POLL_INTERVAL_MINUTES,
     POLL_PAGE_LIMIT,
     REQUEST_TIMEOUT,
+    SOURCE_PAGE_DELAY,
     USER_AGENT,
     font_path_for,
 )
@@ -313,6 +320,258 @@ def _manga_source(manga) -> str:
     if manga is None:
         return "asq"
     return "asq" if (getattr(manga, "source", None) == "asq" or asq.is_asq_id(manga.id)) else "legacy"
+
+
+# ---------------------------------------------------------------------------
+# Catalog warming: ingest listing cards into Manga as catalog-only rows so
+# discover/search/filters/rankings/similar draw on a large local pool.
+# Catalog rows carry no chapters and are never chapter-synced by the
+# watcher; adding a work to a library promotes it (catalog_only=False).
+# ---------------------------------------------------------------------------
+
+_catalog_lock = threading.Lock()
+
+
+def _parse_iso_z(value) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.strptime(str(value), "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError):
+        return None
+
+
+def ingest_catalog_items(items, *, genre: str | None = None,
+                         max_rows: int | None = None) -> dict:
+    """Upsert listing/search cards as catalog rows (bounded, fail-open).
+
+    Existing library rows are only backfilled (fill-if-empty + fresher
+    latest-chapter info); new rows are catalog_only. New inserts stop at
+    CATALOG_MAX_ROWS total manga rows so the pool cannot grow unbounded.
+    """
+    cap = CATALOG_MAX_ROWS if max_rows is None else max(0, int(max_rows))
+    inserted = updated = skipped = 0
+    try:
+        with session_scope() as s:
+            total = int(s.scalar(select(func.count()).select_from(models.Manga)) or 0)
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                manga_id = str(item.get("id") or "")
+                if not asq.is_asq_id(manga_id):
+                    skipped += 1
+                    continue
+                tags = [t for t in (item.get("tags") or []) if t]
+                if genre and genre not in tags:
+                    tags = [genre, *tags]
+                latest_at = _parse_iso_z(item.get("latest_chapter_at"))
+                manga = s.get(models.Manga, manga_id)
+                if manga is None:
+                    if total >= cap:
+                        skipped += 1
+                        continue
+                    manga = models.Manga(
+                        id=manga_id,
+                        title=item.get("title") or manga_id,
+                        title_ar=item.get("title_ar"),
+                        description=item.get("description") or None,
+                        cover_remote=item.get("cover_remote"),
+                        year=item.get("year"),
+                        status=item.get("status"),
+                        author=item.get("author"),
+                        artist=item.get("artist"),
+                        tags=json.dumps(tags, ensure_ascii=False) if tags else None,
+                        original_language=item.get("original_language") or "ja",
+                        source="asq",
+                        catalog_only=True,
+                        latest_chapter_number=item.get("latest_chapter_number"),
+                        catalog_seen_at=models.utcnow(),
+                        last_new_chapter_at=latest_at,
+                    )
+                    s.add(manga)
+                    total += 1
+                    inserted += 1
+                    continue
+                changed = False
+                fill = {
+                    "title_ar": item.get("title_ar"),
+                    "description": item.get("description") or None,
+                    "cover_remote": item.get("cover_remote"),
+                    "year": item.get("year"),
+                    "status": item.get("status"),
+                    "author": item.get("author"),
+                    "artist": item.get("artist"),
+                }
+                for name, value in fill.items():
+                    if value and not getattr(manga, name, None):
+                        setattr(manga, name, value)
+                        changed = True
+                if tags:
+                    try:
+                        existing_tags = json.loads(manga.tags) if manga.tags else []
+                    except (TypeError, ValueError):
+                        existing_tags = []
+                    merged = list(existing_tags)
+                    for tag in tags:
+                        if tag not in merged:
+                            merged.append(tag)
+                    if merged != existing_tags:
+                        manga.tags = json.dumps(merged[:16], ensure_ascii=False)
+                        changed = True
+                if item.get("latest_chapter_number") and \
+                        manga.latest_chapter_number != item["latest_chapter_number"]:
+                    manga.latest_chapter_number = item["latest_chapter_number"]
+                    changed = True
+                if latest_at and (manga.last_new_chapter_at is None
+                                  or latest_at > manga.last_new_chapter_at):
+                    # Only catalog rows take their update time from listings;
+                    # library rows keep the sync-driven timestamp.
+                    if getattr(manga, "catalog_only", False):
+                        manga.last_new_chapter_at = latest_at
+                        changed = True
+                if changed:
+                    manga.catalog_seen_at = models.utcnow()
+                    updated += 1
+                else:
+                    skipped += 1
+    except Exception:  # noqa: BLE001 - warming must never break a request
+        logger.warning("catalog ingest failed", exc_info=True)
+        return {"inserted": inserted, "updated": updated, "skipped": skipped,
+                "error": True}
+    return {"inserted": inserted, "updated": updated, "skipped": skipped}
+
+
+def enrich_catalog(limit: int | None = None) -> dict:
+    """Fill tags/status/year/author for catalog rows missing metadata.
+
+    Sequential detail fetches (cached in asq), bounded per run, polite
+    delay between fetches. Failures mark last_checked_at so a broken work
+    does not block the queue forever.
+    """
+    budget = CATALOG_ENRICH_PER_RUN if limit is None else max(0, min(int(limit), 60))
+    if budget <= 0:
+        return {"checked": 0, "enriched": 0, "failed": 0}
+    with session_scope() as s:
+        rows = list(s.scalars(
+            select(models.Manga)
+            .where(models.Manga.catalog_only == True)  # noqa: E712
+            .order_by(models.Manga.last_checked_at.isnot(None),
+                      models.Manga.last_checked_at)
+            .limit(budget * 3)
+        ))
+        candidates = [m.id for m in rows
+                      if not m.tags or not m.status or not m.year][:budget]
+    enriched = failed = 0
+    for index, manga_id in enumerate(candidates):
+        if _stop.is_set():
+            break
+        if index and SOURCE_PAGE_DELAY:
+            time.sleep(SOURCE_PAGE_DELAY)
+        try:
+            info = asq.get_manga(manga_id)
+        except Exception:  # noqa: BLE001
+            failed += 1
+            with session_scope() as s:
+                manga = s.get(models.Manga, manga_id)
+                if manga is not None:
+                    manga.last_checked_at = models.utcnow()
+            continue
+        with session_scope() as s:
+            manga = s.get(models.Manga, manga_id)
+            if manga is None:
+                continue
+            if info.get("title"):
+                manga.title = info["title"]
+            for name in ("title_ar", "description", "cover_remote", "year",
+                         "status", "author", "artist"):
+                if info.get(name):
+                    setattr(manga, name, info[name])
+            if info.get("tags"):
+                manga.tags = json.dumps(info["tags"][:16], ensure_ascii=False)
+            manga.last_checked_at = models.utcnow()
+            manga.catalog_seen_at = models.utcnow()
+        enriched += 1
+    return {"checked": len(candidates), "enriched": enriched, "failed": failed}
+
+
+# Rotation plan: (kind, key) chunks of listing pages. Each run advances one
+# chunk (CATALOG_PAGES_PER_RUN pages) and wraps at CATALOG_MAX_SOURCE_PAGE,
+# so the pool deepens gradually instead of re-fetching page 1 forever.
+_CATALOG_PLAN = [
+    ("order", "views"), ("order", "latest"), ("order", "alphabet"),
+    ("genre", "أكشن"), ("genre", "مغامرات"), ("genre", "فانتازيا"),
+    ("genre", "رومانسية"), ("genre", "كوميديا"), ("genre", "دراما"),
+    ("order", "rating"), ("genre", "شونين"), ("genre", "غموض"),
+]
+
+
+def catalog_warm_once(*, pages: int | None = None,
+                      enrich: int | None = None) -> dict:
+    """One bounded warming run: a chunk of listing pages + enrichment."""
+    if not _catalog_lock.acquire(blocking=False):
+        return {"skipped": "already_running"}
+    try:
+        page_budget = CATALOG_PAGES_PER_RUN if pages is None else max(1, min(int(pages), 12))
+        limit = page_budget * asq.SOURCE_PAGE_SIZE
+        try:
+            cursor = int(get_setting("catalog_cursor", "0") or 0)
+        except ValueError:
+            cursor = 0
+        kind, key = _CATALOG_PLAN[cursor % len(_CATALOG_PLAN)]
+        start_page = 1 + (cursor // len(_CATALOG_PLAN)) * page_budget
+        if start_page > CATALOG_MAX_SOURCE_PAGE:
+            cursor = 0
+            kind, key = _CATALOG_PLAN[0]
+            start_page = 1
+        items: list[dict] = []
+        error = None
+        try:
+            if kind == "genre":
+                items = asq.browse_genre(key, order="views", limit=limit,
+                                         page=start_page)
+            else:
+                items = asq.browse_ordered(key, limit=limit, page=start_page)
+        except Exception as exc:  # noqa: BLE001 - stale cache already tried
+            error = str(exc)[:300]
+            logger.warning("catalog warm fetch failed (%s %s p%s): %s",
+                           kind, key, start_page, exc)
+        ingest = ingest_catalog_items(items, genre=key if kind == "genre" else None)
+        enriched = enrich_catalog(enrich)
+        # Advance even on failure so one broken slice cannot stall rotation;
+        # an empty deep page wraps this slice back via the cursor reset.
+        set_setting("catalog_cursor", str(cursor + 1))
+        with session_scope() as s:
+            catalog_total = int(s.scalar(
+                select(func.count()).select_from(models.Manga)
+                .where(models.Manga.catalog_only == True)) or 0)  # noqa: E712
+            manga_total = int(s.scalar(
+                select(func.count()).select_from(models.Manga)) or 0)
+        result = {
+            "kind": kind, "key": key, "start_page": start_page,
+            "pages": page_budget, "fetched": len(items),
+            **ingest, "enrich": enriched,
+            "catalog_total": catalog_total, "manga_total": manga_total,
+            "error": error,
+        }
+        logger.info("catalog warm: %s", result)
+        return result
+    finally:
+        _catalog_lock.release()
+
+
+def _catalog_loop() -> None:
+    logger.info("catalog warmer started")
+    # Let the app finish booting / serve first requests before warming.
+    if _stop.wait(20):
+        return
+    while not _stop.is_set():
+        try:
+            catalog_warm_once()
+        except Exception:  # noqa: BLE001
+            logger.exception("catalog warm failed")
+        if _stop.wait(max(900.0, CATALOG_INTERVAL_HOURS * 3600.0)):
+            break
+    logger.info("catalog warmer stopped")
 
 
 def friendly_error(exc: Exception | str) -> str:
@@ -1708,6 +1967,7 @@ def _add_asq_to_library(manga_id: str, auto_translate: bool | None = None) -> di
             s.add(manga)
         else:
             manga.source = "asq"
+            manga.catalog_only = False  # promoted from catalog to library
             manga.auto_translate = auto_translate
             manga.title = info.get("title") or manga.title
             manga.title_ar = info.get("title_ar") or manga.title_ar
@@ -1763,7 +2023,11 @@ def add_to_library(manga_id: str, auto_translate: bool | None = None) -> dict:
 def sync_all() -> dict:
     """Check every library manga once (used by the watcher and the external cron endpoint)."""
     with session_scope() as s:
-        records = [(m.id, m.title_ar or m.title or "") for m in s.scalars(select(models.Manga)) if _manga_source(m) == "asq"]
+        in_library = set(s.scalars(select(models.UserManga.manga_id)))
+        records = [(m.id, m.title_ar or m.title or "")
+                   for m in s.scalars(select(models.Manga))
+                   if _manga_source(m) == "asq"
+                   and (not getattr(m, "catalog_only", False) or m.id in in_library)]
     added = 0
     upgraded = 0
     queued = 0
@@ -1975,6 +2239,11 @@ def start_background() -> None:
         watcher = threading.Thread(target=_watcher_loop, name="hibr-watcher", daemon=True)
         _threads["watcher"] = watcher
         watcher.start()
+        if CATALOG_ENABLED:
+            catalog = threading.Thread(target=_catalog_loop,
+                                       name="hibr-catalog", daemon=True)
+            _threads["catalog"] = catalog
+            catalog.start()
 
 
 def stop_background() -> None:

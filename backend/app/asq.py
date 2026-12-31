@@ -19,11 +19,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 
-from .config import REQUEST_TIMEOUT, USER_AGENT
+from .config import REQUEST_TIMEOUT, SOURCE_PAGE_DELAY, USER_AGENT
 
 logger = logging.getLogger("hibr.asq")
 
@@ -453,51 +453,162 @@ def parse_search(payload: dict | list, limit: int = 12) -> list[dict]:
     return out
 
 
-def parse_browse(page: str, limit: int = 12) -> list[dict]:
-    """Extract manga links from the site's manga listing/home page."""
+_AR_MONTHS = {
+    "يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "ابريل": 4, "مايو": 5,
+    "يونيو": 6, "يوليو": 7, "أغسطس": 8, "اغسطس": 8, "سبتمبر": 9,
+    "أكتوبر": 10, "اكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12,
+}
+
+
+def parse_source_date(raw: str | None) -> str | None:
+    """Parse a listing date ('25 ديسمبر، 2026' / 'منذ 3 ساعات') to ISO-Z."""
+    text = _text(raw or "").translate(_ARABIC_DIGITS)
+    if not text:
+        return None
+    m = re.search(r"(\d{1,2})\s+([^\s،,]+)[،,]?\s+(\d{4})", text)
+    if m and m.group(2) in _AR_MONTHS:
+        try:
+            dt = datetime(int(m.group(3)), _AR_MONTHS[m.group(2)], int(m.group(1)),
+                          tzinfo=timezone.utc)
+        except ValueError:
+            return None
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", text)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}T00:00:00Z"
+    rel = re.search(r"منذ\s+(\d+)?\s*(دقيقة|دقيقتين|دقائق|ساعة|ساعتين|ساعات|يوم|يومين|أيام|أسبوع|اسبوع|شهر|أشهر|سنة)", text)
+    if rel:
+        n = int(rel.group(1) or (2 if rel.group(2) in ("دقيقتين", "ساعتين", "يومين") else 1))
+        unit = rel.group(2)
+        seconds = n * (60 if "دق" in unit else 3600 if "ساع" in unit else
+                       86400 if unit in ("يوم", "يومين", "أيام") else
+                       604800 if "سبوع" in unit else 2592000 if "شهر" in unit or unit == "أشهر" else 31536000)
+        dt = datetime.now(timezone.utc).timestamp() - seconds
+        return datetime.fromtimestamp(dt, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return None
+
+
+def _listing_item(slug: str, title: str, cover: str | None) -> dict:
+    mid = PREFIX + slug
+    return {
+        "id": mid,
+        "title": title or slug.replace("-", " "),
+        "title_ar": None,
+        "description": "",
+        "cover_remote": cover or f"{BASE_URL}/manga/{slug}/",
+        "cover_url": f"/api/covers/{mid}",
+        "year": None,
+        "status": None,
+        "author": None,
+        "artist": None,
+        "tags": [],
+        "original_language": "ja",
+        "available_languages": ["ar"],
+        "source": "asq",
+        "latest_chapter_number": None,
+        "latest_chapter_at": None,
+        "source_rating": None,
+    }
+
+
+def _parse_listing_cards(page: str, limit: int) -> list[dict]:
+    """Parse Madara listing cards (page-item-detail blocks) with the extra
+    fields the plain anchor scan misses: latest chapter + its date and the
+    source rating. Returns [] when the markup is not a listing grid."""
+    blocks = re.split(r'class=["\'][^"\']*page-item-detail[^"\']*["\']', page, flags=re.I)[1:]
     out: list[dict] = []
     seen: set[str] = set()
-    for m in re.finditer(
-        r"""<a\b[^>]*href=["']([^"']*/manga/([^"'/?#]+)/?)["'][^>]*>([\s\S]{0,200}?)</a>""",
-        page,
-        flags=re.I,
-    ):
-        slug = m.group(2)
+    for block in blocks:
+        block = block[:6000]
+        m = re.search(r'href=["\'][^"\']*/manga/([^"\'/?#]+)/?["\']', block, flags=re.I)
+        if not m:
+            continue
+        slug = unquote(m.group(1))
         if slug in seen or slug in ("page", "feed", "genre", "tag"):
             continue
-        label = _text(m.group(3))
-        img_m = re.search(r"<img\b[^>]*>", m.group(3), flags=re.I)
+        title = ""
+        tm = re.search(
+            r'post-title[\s\S]{0,600}?<a\b[^>]*href=["\'][^"\']*/manga/'
+            + re.escape(m.group(1)) + r'/?["\'][^>]*>([\s\S]*?)</a>',
+            block, flags=re.I)
+        if tm:
+            title = _text(tm.group(1))
+        if not title:
+            am = re.search(r'<a\b[^>]*title=["\']([^"\']+)["\']', block, flags=re.I)
+            title = _text(am.group(1)) if am else ""
         cover = None
+        img_m = re.search(r"<img\b[^>]*>", block, flags=re.I)
         if img_m:
-            cover = _attr(img_m.group(0), "data-src") or _attr(img_m.group(0), "src")
-            if cover and cover.startswith("data:"):
+            cover = (_attr(img_m.group(0), "data-src")
+                     or _attr(img_m.group(0), "data-lazy-src")
+                     or _attr(img_m.group(0), "src"))
+            if cover and (cover.startswith("data:") or "dflazy" in cover):
                 cover = None
-        if not label:
-            label = slug.replace("-", " ")
+        item = _listing_item(slug, title, cover)
+        ch = re.search(
+            r'href=["\'][^"\']*/manga/' + re.escape(m.group(1)) +
+            r'/([^"\'/?#]+)/?["\'][^>]*>([\s\S]{0,80}?)</a>',
+            block, flags=re.I)
+        if ch:
+            number, _t = _chapter_number(_text(ch.group(2)), unquote(ch.group(1)))
+            item["latest_chapter_number"] = number
+        dm = re.search(r'class=["\'][^"\']*timediff[^"\']*["\'][^>]*>([\s\S]*?)</span>',
+                       block, flags=re.I)
+        if dm:
+            item["latest_chapter_at"] = parse_source_date(dm.group(1))
+        rm = re.search(r'class=["\'][^"\']*score[^"\']*["\'][^>]*>([\d.]+)<', block)
+        if rm:
+            try:
+                item["source_rating"] = float(rm.group(1))
+            except ValueError:
+                pass
         seen.add(slug)
-        mid = PREFIX + slug
-        out.append(
-            {
-                "id": mid,
-                "title": label,
-                "title_ar": None,
-                "description": "",
-                "cover_remote": cover or f"{BASE_URL}/manga/{slug}/",
-                "cover_url": f"/api/covers/{mid}",
-                "year": None,
-                "status": None,
-                "author": None,
-                "artist": None,
-                "tags": [],
-                "original_language": "ja",
-                "available_languages": ["ar"],
-                "source": "asq",
-            }
-        )
+        out.append(item)
         if len(out) >= limit:
             break
     return out
 
+
+def parse_browse(page: str, limit: int = 12) -> list[dict]:
+    """Extract manga from a listing/home page (cards first, anchors fallback)."""
+    cards = _parse_listing_cards(page, limit)
+    if len(cards) >= 3:
+        return cards
+    out: list[dict] = []
+    by_slug: dict[str, dict] = {}
+    for m in re.finditer(
+        r"""<a\b([^>]*)href=["']([^"']*/manga/([^"'/?#]+)/?)["'][^>]*>([\s\S]{0,400}?)</a>""",
+        page,
+        flags=re.I,
+    ):
+        slug = unquote(m.group(3))
+        if slug in ("page", "feed", "genre", "tag"):
+            continue
+        label = _text(m.group(4))
+        img_m = re.search(r"<img\b[^>]*>", m.group(4), flags=re.I)
+        cover = None
+        if img_m:
+            cover = _attr(img_m.group(0), "data-src") or _attr(img_m.group(0), "src")
+            if cover and (cover.startswith("data:") or "dflazy" in cover):
+                cover = None
+        if slug in by_slug:
+            # A later anchor often carries the real title/cover (the first
+            # is usually the thumbnail with an empty label).
+            item = by_slug[slug]
+            if label and item["title"] == slug.replace("-", " "):
+                item["title"] = label
+            if cover and not str(item.get("cover_remote") or "").startswith("http"):
+                item["cover_remote"] = cover
+            elif cover and item["cover_remote"].endswith(f"/manga/{slug}/"):
+                item["cover_remote"] = cover
+            continue
+        item = _listing_item(slug, label, cover)
+        by_slug[slug] = item
+        out.append(item)
+        if len(out) >= limit:
+            break
+    # Prefer whichever scan found more distinct works.
+    return cards if len(cards) > len(out) else out
 
 def parse_manga_page(page: str, slug: str = "") -> dict:
     """Parse a manga detail page (Madara-theme markup).
@@ -751,70 +862,254 @@ def _fetch_search(q: str, limit: int) -> list[dict]:
     return items
 
 
-def search_with_meta(query: str, limit: int = 20) -> tuple[list[dict], dict]:
+_AR_NORMALIZE = str.maketrans({
+    "إ": "ا", "أ": "ا", "آ": "ا", "ة": "ه", "ى": "ي", "ؤ": "و", "ئ": "ي",
+    "ـ": "", "ً": "", "ٌ": "", "ٍ": "", "َ": "", "ُ": "", "ِ": "", "ّ": "", "ْ": "",
+})
+
+
+def search_variants(query: str) -> list[str]:
+    """Bounded spelling variants for broader search (original first).
+
+    Arabic readers type ة/ه, ي/ى and hamza forms interchangeably and often
+    prefix «مانجا»; Latin titles are also tried hyphenated. At most 4
+    variants, and extra variants are only fetched when results are thin.
+    """
+    q = re.sub(r"\s+", " ", (query or "").strip())
+    variants: list[str] = []
+
+    def add(value: str) -> None:
+        value = re.sub(r"\s+", " ", value).strip(" -")
+        if value and value.casefold() not in {v.casefold() for v in variants}:
+            variants.append(value)
+
+    add(q)
+    stripped = re.sub(r"^(?:مانجا|مانغا|manga)\s+", "", q, flags=re.I)
+    add(stripped)
+    add(stripped.translate(_AR_NORMALIZE))
+    if re.search(r"[A-Za-z]", stripped):
+        add(stripped.replace("-", " "))
+        add(re.sub(r"\s+", "-", stripped))
+    else:
+        # First word alone often matches where the full phrase does not.
+        words = stripped.split()
+        if len(words) > 1:
+            add(words[0])
+    return variants[:4]
+
+
+def _fetch_search_broad(q: str, limit: int):
+    """Search with variants merged/deduped; partial results stay uncached
+    when a later variant failed, so a transient error cannot pin a thin
+    result set under the query."""
+    merged: list[dict] = []
+    seen: set[str] = set()
+    failures = 0
+    for index, variant in enumerate(search_variants(q)):
+        if index and len(merged) >= max(8, limit // 2):
+            break  # enough results; stay polite to the source
+        if index and SOURCE_PAGE_DELAY:
+            time.sleep(min(SOURCE_PAGE_DELAY, 1.0))
+        try:
+            items = _fetch_search(variant, limit)
+        except AsqError:
+            failures += 1
+            if not merged and index == 0:
+                raise
+            continue
+        for item in items:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                merged.append(item)
+            if len(merged) >= limit:
+                break
+        if len(merged) >= limit:
+            break
+    return merged[:limit], failures == 0
+
+
+def search_with_meta(query: str, limit: int = 40) -> tuple[list[dict], dict]:
     q = (query or "").strip()
+    limit = max(1, min(int(limit), 80))
     if not q:
         return browse_with_meta(limit)
     return _cached_fetch(
         "search", f"search:{q.lower()}:{limit}", mem_ttl=300, persist_ttl=TTL_SEARCH,
-        fetch=lambda: _fetch_search(q, limit),
+        fetch=lambda: _fetch_search_broad(q, limit),
     )
 
 
-def search(query: str, limit: int = 20) -> list[dict]:
+def search(query: str, limit: int = 40) -> list[dict]:
     return search_with_meta(query, limit)[0]
 
 
-def browse_with_meta(limit: int = 20) -> tuple[list[dict], dict]:
+def browse_with_meta(limit: int = 42) -> tuple[list[dict], dict]:
     return browse_ordered_with_meta("latest", limit)
 
 
-def browse(limit: int = 20) -> list[dict]:
+def browse(limit: int = 42) -> list[dict]:
     return browse_ordered("latest", limit)
 
 
 # Madara (the WordPress theme 3asq runs) sorts its /manga/ listing with
-# ?m_orderby=<key>. Unknown keys simply fall back to the default listing,
-# so a theme change degrades to "latest" instead of breaking the home page.
+# ?m_orderby=<key> and paginates as /manga/page/<n>/. Genre archives live
+# at /manga-genre/<slug>/ (+ /page/<n>/). Unknown keys simply fall back to
+# the default listing, so a theme change degrades instead of breaking.
 _ORDER_KEYS = {"latest", "views", "trending", "rating", "alphabet", "new-manga"}
+# One source listing page currently yields ~21 works.
+SOURCE_PAGE_SIZE = 21
+MAX_BROWSE_LIMIT = 630  # 30 listing pages, hard bound per call
+
+# Arabic genre label (as shown in حبر) -> source genre slug. Aliases cover
+# the wording differences between our chips and the source taxonomy.
+GENRE_SLUGS = {
+    "أكشن": "action", "مغامرات": "adventure", "مغامرة": "adventure",
+    "كوميديا": "comedy", "دراما": "drama", "فانتازيا": "fantasy",
+    "خيال": "fantasy", "رومانسية": "romance", "رعب": "horror",
+    "خيال علمي": "sci-fi", "شونين": "shounen", "سينين": "seinen",
+    "شوجو": "shoujo", "جوسي": "josei", "غموض": "mystery",
+    "رياضة": "sports", "تاريخي": "historical", "تاريخ": "historical",
+    "مدرسي": "school-life", "مدرسة": "school-life",
+    "خارق للطبيعة": "supernatural", "شياطين": "demons",
+    "عسكرية": "military", "علم نفس": "psychological", "نفسي": "psychological",
+    "فنون قتالية": "martial-arts", "قوى خارقة": "super-powers",
+    "مأساة": "tragedy", "شريحة من الحياة": "slice-of-life",
+    "ميكا": "mecha", "حريم": "harem", "إيتشي": "ecchi",
+}
+# Canonical حبر label for a slug (first alias wins in display order).
+GENRE_LABELS = {
+    "action": "أكشن", "adventure": "مغامرات", "comedy": "كوميديا",
+    "drama": "دراما", "fantasy": "فانتازيا", "romance": "رومانسية",
+    "horror": "رعب", "sci-fi": "خيال علمي", "shounen": "شونين",
+    "seinen": "سينين", "shoujo": "شوجو", "josei": "جوسي",
+    "mystery": "غموض", "sports": "رياضة", "historical": "تاريخي",
+    "school-life": "مدرسي", "supernatural": "خارق للطبيعة",
+}
 
 
-def _fetch_browse(order: str, limit: int):
-    """Fetch a listing; fallback listings are returned uncacheable so a
-    transient failure never pins "latest" under e.g. the "views" key."""
-    url = f"{BASE_URL}/manga/" if order == "latest" else f"{BASE_URL}/manga/?m_orderby={order}"
-    try:
-        page = _get(url).text
-        items = parse_browse(page, limit=limit)
-        # An empty listing is never cached so the next request retries.
-        return items, bool(items)
-    except AsqError:
-        fallbacks = [f"{BASE_URL}/manga/", f"{BASE_URL}/"] if order != "latest" else [f"{BASE_URL}/"]
-        last_error: Exception | None = None
-        for fallback_url in fallbacks:
-            try:
-                items = parse_browse(_get(fallback_url).text, limit=limit)
-            except AsqError as exc:
-                last_error = exc
-                continue
+def genre_slug(genre: str | None) -> str | None:
+    """Map a حبر genre label (or a raw slug) to the source genre slug."""
+    text = (genre or "").strip()
+    if not text:
+        return None
+    if text in GENRE_SLUGS:
+        return GENRE_SLUGS[text]
+    lowered = text.lower()
+    if lowered in GENRE_LABELS:
+        return lowered
+    # Arabic-named genres on the source use the label itself as slug.
+    if re.search(r"[\u0600-\u06FF]", text):
+        return re.sub(r"\s+", "-", text)
+    return None
+
+
+def _listing_url(order: str, page: int, genre: str | None = None) -> str:
+    if genre:
+        base = f"{BASE_URL}/manga-genre/{quote(genre)}/"
+    else:
+        base = f"{BASE_URL}/manga/"
+    if page > 1:
+        base += f"page/{page}/"
+    if order != "latest":
+        base += f"?m_orderby={order}"
+    return base
+
+
+def _fetch_browse(order: str, limit: int, page: int = 1, genre: str | None = None):
+    """Fetch listing pages sequentially until ``limit`` works are collected.
+
+    Bounded (<=30 pages), polite (delay between pages, one request at a
+    time), and stops early on an empty/repeated page. A failure on a later
+    page returns the partial list uncacheable; a failure on the first page
+    falls back to the plain listing/home for page 1 (also uncacheable, so
+    a transient failure never pins a fallback under the requested key).
+    """
+    limit = max(1, min(int(limit), MAX_BROWSE_LIMIT))
+    page = max(1, int(page))
+    max_pages = min(30, max(1, -(-limit // SOURCE_PAGE_SIZE) + 1))
+    items: list[dict] = []
+    seen: set[str] = set()
+    for offset in range(max_pages):
+        if offset and SOURCE_PAGE_DELAY:
+            time.sleep(SOURCE_PAGE_DELAY)
+        current = page + offset
+        try:
+            html_page = _get(_listing_url(order, current, genre)).text
+            found = parse_browse(html_page, limit=SOURCE_PAGE_SIZE * 2)
+        except AsqError:
             if items:
-                return items, False
-        if last_error is not None:
-            raise last_error
-        return [], False
+                return items[:limit], False
+            if current != 1:
+                raise
+            fallbacks = [f"{BASE_URL}/manga/", f"{BASE_URL}/"] \
+                if (order != "latest" or genre) else [f"{BASE_URL}/"]
+            last_error: Exception | None = None
+            for fallback_url in fallbacks:
+                try:
+                    found = parse_browse(_get(fallback_url).text, limit=limit)
+                except AsqError as exc:
+                    last_error = exc
+                    continue
+                if found:
+                    return found[:limit], False
+            if last_error is not None:
+                raise last_error
+            return [], False
+        new = [i for i in found if i["id"] not in seen]
+        if not new:
+            break  # empty or repeated page: end of the listing
+        for item in new:
+            seen.add(item["id"])
+            items.append(item)
+        if len(items) >= limit:
+            break
+    # An empty listing is never cached so the next request retries.
+    return items[:limit], bool(items)
 
 
-def browse_ordered_with_meta(order: str = "latest", limit: int = 20) -> tuple[list[dict], dict]:
+def browse_ordered_with_meta(order: str = "latest", limit: int = 42,
+                             page: int = 1) -> tuple[list[dict], dict]:
     order = order if order in _ORDER_KEYS else "latest"
+    limit = max(1, min(int(limit), MAX_BROWSE_LIMIT))
+    page = max(1, min(int(page), 200))
     return _cached_fetch(
-        "home", f"browse:{order}:{limit}", mem_ttl=600, persist_ttl=TTL_HOME,
-        fetch=lambda: _fetch_browse(order, limit),
+        "home", f"browse:{order}:{limit}:p{page}", mem_ttl=600, persist_ttl=TTL_HOME,
+        fetch=lambda: _fetch_browse(order, limit, page),
     )
 
 
-def browse_ordered(order: str = "latest", limit: int = 20) -> list[dict]:
-    return browse_ordered_with_meta(order, limit)[0]
+def browse_ordered(order: str = "latest", limit: int = 42, page: int = 1) -> list[dict]:
+    return browse_ordered_with_meta(order, limit, page)[0]
 
+
+def browse_genre_with_meta(genre: str, order: str = "views", limit: int = 84,
+                           page: int = 1) -> tuple[list[dict], dict]:
+    """Deeper genre archive listing; items are tagged with the genre."""
+    slug = genre_slug(genre)
+    if not slug:
+        return [], {"kind": "genre", "key": f"genre:{genre}", "cached": False,
+                    "stale": False, "message": None, "cached_at": None}
+    order = order if order in _ORDER_KEYS else "views"
+    limit = max(1, min(int(limit), MAX_BROWSE_LIMIT))
+    page = max(1, min(int(page), 200))
+    label = GENRE_LABELS.get(slug, (genre or "").strip())
+
+    def fetch():
+        items, cacheable = _fetch_browse(order, limit, page, genre=slug)
+        for item in items:
+            if label and label not in (item.get("tags") or []):
+                item["tags"] = [label, *(item.get("tags") or [])]
+        return items, cacheable
+
+    return _cached_fetch(
+        "genre", f"genre:{slug}:{order}:{limit}:p{page}",
+        mem_ttl=600, persist_ttl=TTL_HOME, fetch=fetch,
+    )
+
+
+def browse_genre(genre: str, order: str = "views", limit: int = 84,
+                 page: int = 1) -> list[dict]:
+    return browse_genre_with_meta(genre, order, limit, page)[0]
 
 def _backfill_manga_row(info: dict) -> None:
     """Persist enriched metadata onto an existing Manga row (fill-if-empty).
@@ -1007,6 +1302,8 @@ __all__ = [
     "TTL_SEARCH",
     "browse",
     "browse_ordered",
+    "browse_genre",
+    "browse_genre_with_meta",
     "browse_ordered_with_meta",
     "browse_with_meta",
     "clear_cache",
@@ -1028,6 +1325,9 @@ __all__ = [
     "parse_chapters",
     "parse_manga_page",
     "parse_search",
+    "parse_source_date",
+    "genre_slug",
+    "search_variants",
     "search",
     "search_with_meta",
     "slug_of",

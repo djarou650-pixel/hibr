@@ -39,6 +39,13 @@ class Manga(Base):
     tags = Column(Text, nullable=True)  # JSON array
     original_language = Column(String, nullable=True)
     source = Column(String, nullable=False, default="asq", server_default="asq")
+    # Catalog-only rows are ingested from source listings to widen
+    # discover/search/filters; they have no synced chapters and are
+    # excluded from the watcher + legacy-library claim until a reader
+    # adds the work (pipeline._add_asq_to_library clears the flag).
+    catalog_only = Column(Boolean, default=False, nullable=False, server_default="0")
+    latest_chapter_number = Column(String, nullable=True)
+    catalog_seen_at = Column(DateTime, nullable=True)
     auto_translate = Column(Boolean, default=False, nullable=False)
     added_at = Column(DateTime, default=utcnow, nullable=False)
     watch_started_at = Column(DateTime, default=utcnow, nullable=False)
