@@ -3776,9 +3776,12 @@ function loadPagedImage(reader, bust = '') {
   }
   if (reader.zoom === 'width') reader.dom.stage.scrollTop = 0;
 
-  // prefetch next pages
+  // Prefetch next pages (2 ahead; none on Save-Data / 2G so the current
+  // page never competes with speculative downloads on slow links).
+  const conn = navigator.connection || {};
+  const prefetchAhead = (conn.saveData || /2g/.test(conn.effectiveType || '')) ? 0 : 2;
   const step = second != null ? 2 : 1;
-  for (let k = 1; k <= 4; k++) {
+  for (let k = 1; k <= prefetchAhead; k++) {
     const next = index + k * step;
     if (next >= reader.pages) break;
     const key = `${reader.ch.is_translated ? 'ar' : 'orig'}:${next}`;

@@ -11,3 +11,5 @@ psycopg[binary]>=3.1
 # Web Push (VAPID) new-chapter notifications; keys are generated once and
 # stored in the settings table, so no env vars are needed.
 pywebpush==2.5.0
+# Precompressed (brotli) app-shell assets; gzip fallback if absent.
+brotli==1.1.0

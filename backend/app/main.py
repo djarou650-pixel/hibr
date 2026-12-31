@@ -1,6 +1,8 @@
 """FastAPI application for Hibr — light Arabic-only manga library."""
 from __future__ import annotations
 
+import contextvars
+import gzip
 import hashlib
 import hmac
 import html as _html
@@ -13,7 +15,9 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -68,7 +72,7 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Hibr", description="مكتبة مانغا عربية خفيفة", lifespan=lifespan)
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+app.add_middleware(GZipMiddleware, minimum_size=512, compresslevel=6)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1132,18 +1136,31 @@ def _library_payload(session, user: models.User | None) -> dict:
         e.manga_id: e
         for e in session.scalars(select(models.UserManga).where(models.UserManga.user_id == user.id))
     }
+    # Batched (was: load every manga row + 3 queries per library manga,
+    # which on Neon meant dozens of round-trips per home load).
     mangas = [
-        m for m in session.scalars(select(models.Manga).order_by(models.Manga.added_at.desc()))
-        if m.id in entries and pipeline._manga_source(m) == "asq"
-    ]
+        m for m in session.scalars(
+            select(models.Manga)
+            .where(models.Manga.id.in_(list(entries)))
+            .order_by(models.Manga.added_at.desc()))
+        if pipeline._manga_source(m) == "asq"
+    ] if entries else []
+    chapters_by_manga: dict[str, list] = {}
+    if mangas:
+        for ch in session.scalars(select(models.Chapter).where(
+                models.Chapter.manga_id.in_([m.id for m in mangas]))):
+            chapters_by_manga.setdefault(ch.manga_id, []).append(ch)
+    all_chapter_ids = [c.id for cs in chapters_by_manga.values() for c in cs]
+    all_progress = _progress_map(session, user.id, all_chapter_ids)
+    all_jobs = _latest_job_map(session, [
+        c.id for cs in chapters_by_manga.values() for c in cs
+        if c.status in ("queued", "translating")])
     items, continue_items = [], []
     for manga in mangas:
         entry = entries[manga.id]
-        chapters = pipeline.sort_chapters(
-            list(session.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga.id)))
-        )
-        progress = _progress_map(session, user.id, [c.id for c in chapters])
-        jobs = _latest_job_map(session, [c.id for c in chapters if c.status in ("queued", "translating")])
+        chapters = pipeline.sort_chapters(chapters_by_manga.get(manga.id, []))
+        progress = {c.id: all_progress[c.id] for c in chapters if c.id in all_progress}
+        jobs = all_jobs
         latest = chapters[-1] if chapters else None
         read_count = sum(1 for pr in progress.values() if pr.read)
         last = max(
@@ -1213,7 +1230,8 @@ _GENRE_CHIPS = ["أكشن", "مغامرات", "كوميديا", "دراما", "�
 def _home_items(raw: list[dict], library_ids: set) -> list[dict]:
     out = []
     for item in raw:
-        item = dict(item)
+        item = {k: v for k, v in item.items()
+                if k not in ("cover_remote", "description", "original_language") and v not in (None, "", [])}
         item["in_library"] = item["id"] in library_ids
         item["source"] = "asq"
         item["cover_url"] = f"/api/covers/{item['id']}" if item.get("cover_remote") else None
@@ -1233,8 +1251,9 @@ def home(request: Request) -> dict:
             for tag in item.get("tags") or []:
                 if tag not in genres:
                     genres.append(tag)
+        known = _known_manga(s)
         tag_counts: dict[str, int] = {}
-        for manga in _known_manga(s):
+        for manga in known:
             for tag in _parse_tags(manga.tags):
                 tag_counts[tag] = tag_counts.get(tag, 0) + 1
         for tag, _n in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0])):
@@ -1242,7 +1261,7 @@ def home(request: Request) -> dict:
                 genres.append(tag)
         counts = _catalog_counts(s)
         # Completed section comes from known manga (no extra source call).
-        completed_rows = [m for m in _known_manga(s) if m.status == "completed"]
+        completed_rows = [m for m in known if m.status == "completed"]
         completed_views = _views_map(s, [m.id for m in completed_rows])
         completed_rows.sort(
             key=lambda m: (completed_views.get(m.id, 0),
@@ -1258,18 +1277,34 @@ def home(request: Request) -> dict:
         _attach_card_stats(s, library["items"])
     popular, latest, source_error = [], [], None
     asq.drain_fetch_metas()
-    try:
-        popular_raw = asq.browse_ordered("views", limit=36)
-        pipeline.ingest_catalog_items(popular_raw)
-        popular = _home_items(popular_raw, library_ids)
-    except asq.AsqError as exc:
-        source_error = str(exc)
-    try:
-        latest_raw = asq.browse_ordered("latest", limit=36)
-        pipeline.ingest_catalog_items(latest_raw)
-        latest = _home_items(latest_raw, library_ids)
-    except asq.AsqError as exc:
-        source_error = source_error or str(exc)
+    # Popular + latest in parallel (was sequential: two source round-trips
+    # back to back); catalog ingest runs in a daemon thread so writing to
+    # Neon never blocks the home response.
+    def _browse(order):
+        asq.drain_fetch_metas()
+        try:
+            return asq.browse_ordered(order, limit=36), None, asq.drain_fetch_metas()
+        except asq.AsqError as exc:
+            return None, exc, asq.drain_fetch_metas()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        # Each thread gets its own context copy so fetch metas (stale flags)
+        # can be merged back into this request afterwards.
+        futures = {order: pool.submit(contextvars.copy_context().run, _browse, order)
+                   for order in ("views", "latest")}
+        raws = {}
+        for order, future in futures.items():
+            raw, exc, metas = future.result()
+            for meta in metas:
+                asq._record_meta(meta)
+            if exc is not None:
+                source_error = source_error or str(exc)
+            elif raw is not None:
+                raws[order] = raw
+    for raw in raws.values():
+        threading.Thread(target=pipeline.ingest_catalog_items,
+                         args=(raw,), daemon=True).start()
+    popular = _home_items(raws.get("views") or [], library_ids)
+    latest = _home_items(raws.get("latest") or [], library_ids)
     if not popular:
         popular = latest
     with session_scope() as s:
@@ -1305,7 +1340,7 @@ def home(request: Request) -> dict:
     favorites = [i for i in library["items"] if i.get("favorite")]
     return {
         "user": library["user"],
-        "featured": popular[:5],
+        "featured": [],  # frontend falls back to popular[:5]; avoids duplicating 5 cards
         "popular": popular,
         "latest": latest,
         "completed": completed,
@@ -3432,6 +3467,82 @@ def pwa_icon(request: Request):
     return _cached_bytes_response(
         request, icons.generated_icon_png(sizes[name]), "image/png",
         "public, max-age=604800, immutable")
+
+
+# ---------------------------------------------------------------------------
+# Precompressed app shell assets (brotli/gzip once, cached in memory)
+# ---------------------------------------------------------------------------
+
+try:
+    import brotli as _brotli
+except Exception:  # noqa: BLE001 - optional; gzip still applies
+    _brotli = None
+
+_ASSET_CACHE: dict[str, tuple[float, dict[str, bytes], str]] = {}
+
+
+def _minify_css(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s*([{}:;,>])\s*", r"\1", text)
+    return text.replace(";}", "}").strip()
+
+
+def _asset_variants(name: str) -> tuple[dict[str, bytes], str]:
+    path = FRONTEND_DIR / name
+    mtime = path.stat().st_mtime
+    hit = _ASSET_CACHE.get(name)
+    if hit and hit[0] == mtime:
+        return hit[1], hit[2]
+    raw = path.read_bytes()
+    if name.endswith(".css"):
+        raw = _minify_css(raw.decode("utf-8")).encode("utf-8")
+    variants = {"identity": raw, "gzip": gzip.compress(raw, 9)}
+    if _brotli is not None:
+        variants["br"] = _brotli.compress(raw, quality=11)
+    etag = f'"{hashlib.sha256(raw).hexdigest()[:32]}"'
+    _ASSET_CACHE[name] = (mtime, variants, etag)
+    return variants, etag
+
+
+def _serve_asset(request: Request, name: str, media_type: str,
+                 cache_control: str):
+    if not (FRONTEND_DIR / name).exists():
+        raise HTTPException(status_code=404, detail="not found")
+    variants, etag = _asset_variants(name)
+    headers = {"Cache-Control": cache_control, "ETag": etag,
+               "Vary": "Accept-Encoding"}
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers=headers)
+    accept = request.headers.get("accept-encoding") or ""
+    for encoding in ("br", "gzip"):
+        if encoding in variants and encoding in accept:
+            headers["Content-Encoding"] = encoding
+            return Response(content=variants[encoding],
+                            media_type=media_type, headers=headers)
+    return Response(content=variants["identity"], media_type=media_type,
+                    headers=headers)
+
+
+@app.get("/app.js", include_in_schema=False)
+def app_js(request: Request):
+    # Versioned (?v=N) + immutable: repeat visits download zero JS.
+    return _serve_asset(request, "app.js",
+                        "application/javascript; charset=utf-8",
+                        "public, max-age=31536000, immutable")
+
+
+@app.get("/styles.css", include_in_schema=False)
+def app_css(request: Request):
+    return _serve_asset(request, "styles.css", "text/css; charset=utf-8",
+                        "public, max-age=31536000, immutable")
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/index.html", include_in_schema=False)
+def app_index(request: Request):
+    return _serve_asset(request, "index.html", "text/html; charset=utf-8",
+                        "no-cache")
 
 
 # ---------------------------------------------------------------------------

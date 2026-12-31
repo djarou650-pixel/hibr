@@ -18,7 +18,7 @@
  */
 'use strict';
 
-const CACHE_VERSION = 'v5';
+const CACHE_VERSION = 'v6';
 const PAGES_CACHE = 'hibr-pages-v1';
 const PAGES_CACHE_MAX = 120;
 const SHELL_CACHE = `hibr-shell-${CACHE_VERSION}`;
@@ -27,6 +27,8 @@ const RUNTIME_CACHE = `hibr-runtime-${CACHE_VERSION}`;
 const SHELL_URLS = [
   '/',
   '/index.html',
+  '/app.js?v=16',
+  '/styles.css?v=16',
   '/manifest.webmanifest',
   '/favicon.svg',
   '/icon-192.png',
@@ -252,6 +254,19 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+
+  if (url.pathname.startsWith('/api/covers/')) {
+    // Covers are immutable: cache-first, no revalidation round-trip.
+    event.respondWith((async () => {
+      const cache = await caches.open(RUNTIME_CACHE);
+      const cached = await cache.match(request);
+      if (cached) return cached;
+      const response = await fetch(request);
+      if (response.ok) cache.put(request, response.clone());
+      return response;
+    })());
+    return;
+  }
 
   if (PAGE_IMAGE_RE.test(url.pathname)) {
     event.respondWith(pageImage(request, url).catch(

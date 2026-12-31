@@ -47,6 +47,15 @@ else:
         _normalize_url(DATABASE_URL),
         pool_pre_ping=True,
         pool_recycle=300,
+        pool_size=5,
+        max_overflow=5,
+        pool_timeout=10,
+        # Neon pooled endpoint (PgBouncer transaction mode): psycopg must
+        # not use prepared statements; keepalives avoid dead idle sockets
+        # across the Render->Neon (Singapore) hop.
+        connect_args={"prepare_threshold": None, "connect_timeout": 10,
+                      "keepalives": 1, "keepalives_idle": 30,
+                      "keepalives_interval": 10, "keepalives_count": 3},
         future=True,
     )
 
