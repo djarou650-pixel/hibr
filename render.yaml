@@ -1,9 +1,6 @@
-# Render Blueprint for Hibr (backend on Render).
-# Deploy: https://render.com/docs/blueprint
-# After first deploy, set the generated HIBR_CRON_TOKEN / HIBR_ACCESS_PIN values
-# as secrets (e.g. GitHub Actions secret HIBR_CRON_TOKEN) if you want the
-# external scheduler and the PIN.
-
+# حِبْر على Render — خدمة ويب + PostgreSQL مجانية.
+# مهم جدًا: بدون قاعدة PostgreSQL مربوطة (DATABASE_URL) يعمل الموقع على
+# SQLite داخل قرص مؤقت، فتختفي الحسابات والمكتبة مع كل نشر/إعادة تشغيل.
 databases:
   - name: hibr-db
     plan: free
@@ -22,14 +19,7 @@ services:
         fromDatabase:
           name: hibr-db
           property: connectionString
-      # The host has an ephemeral disk, so mirrored blobs are needed to keep
-      # covers and page images alive across restarts/deploys.
       - key: HIBR_PERSIST_BLOBS
         value: "1"
       - key: HIBR_CRON_TOKEN
         generateValue: true
-      - key: HIBR_ACCESS_PIN
-        generateValue: true
-      # Check sources every 5 minutes so new chapters appear quickly.
-      - key: HIBR_POLL_INTERVAL_MINUTES
-        value: "5"

@@ -6,7 +6,8 @@ from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("HIBR_DATA_DIR", str(BASE_DIR / "data")))
 DB_PATH = DATA_DIR / "hibr.db"
-DATABASE_URL = os.getenv("HIBR_DATABASE_URL", f"sqlite:///{DB_PATH.as_posix()}")
+DATABASE_URL = (os.getenv("HIBR_DATABASE_URL") or os.getenv("DATABASE_URL")
+                or f"sqlite:///{DB_PATH.as_posix()}")
 
 COVERS_DIR = DATA_DIR / "covers"
 CHAPTERS_DIR = DATA_DIR / "chapters"

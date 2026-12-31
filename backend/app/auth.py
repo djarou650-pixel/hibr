@@ -54,13 +54,13 @@ def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def create_session(session, user: models.User) -> str:
+def create_session(session, user: models.User, days: int | None = None) -> str:
     token = secrets.token_urlsafe(32)
     session.add(
         models.UserSession(
             user_id=user.id,
             token_hash=_token_hash(token),
-            expires_at=models.utcnow() + timedelta(days=SESSION_DAYS),
+            expires_at=models.utcnow() + timedelta(days=days or SESSION_DAYS),
         )
     )
     user.last_login_at = models.utcnow()

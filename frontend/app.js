@@ -474,6 +474,16 @@ async function api(path, { method = 'GET', body } = {}, retried = false) {
     pinErr.status = resp.status;
     throw pinErr;
   }
+  if (resp.status === 401 && token && !path.startsWith('/auth/login')
+      && !path.startsWith('/auth/register') && !(data && data.pin_required)) {
+    setToken('');
+    if (state.user) {
+      state.user = null;
+      updateAccountNav();
+      toast('انتهت جلستك، سجّل الدخول من جديد للمتابعة من نفس الصفحة.', 'info');
+      openAuthModal('login');
+    }
+  }
   if (!resp.ok) {
     let msg = data && (data.detail || data.message);
     if (msg && typeof msg !== 'string') msg = JSON.stringify(msg);
@@ -1220,13 +1230,31 @@ function openAuthModal(mode = 'login') {
       autocomplete: isLogin ? 'current-password' : 'new-password',
       placeholder: 'كلمة المرور (8 أحرف على الأقل)', 'aria-label': 'كلمة المرور' });
     const error = el('div', { class: 'error-box hidden' }, icon('alert'), el('div', {}));
+    const showError = (msg) => { error.classList.remove('hidden'); error.lastChild.textContent = msg; };
+    const eye = el('button', { type: 'button', class: 'auth-eye', 'aria-label': 'إظهار كلمة المرور' }, '👁');
+    eye.addEventListener('click', () => {
+      password.type = password.type === 'password' ? 'text' : 'password';
+      eye.setAttribute('aria-label', password.type === 'password' ? 'إظهار كلمة المرور' : 'إخفاء كلمة المرور');
+    });
+    const passwordWrap = el('div', { class: 'auth-password-wrap' }, password, eye);
+    const remember = el('input', { type: 'checkbox', checked: 'checked', class: 'auth-remember-box' });
+    const rememberRow = isLogin
+      ? el('label', { class: 'auth-remember' }, remember, 'تذكّرني على هذا الجهاز (90 يومًا)')
+      : null;
     const submit = el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button' },
       isLogin ? 'تسجيل الدخول' : 'إنشاء الحساب');
     const doSubmit = async () => {
+      // Inline validation before any network call.
+      if (username.value.trim().length < 3) { showError('اكتب اسم المستخدم أو بريدك الإلكتروني.'); username.focus(); return; }
+      if (!isLogin && !/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email.value.trim())) {
+        showError('اكتب بريدًا إلكترونيًا صحيحًا (مثال: name@gmail.com).'); email.focus(); return;
+      }
+      if (password.value.length < 8) { showError('كلمة المرور 8 أحرف على الأقل.'); password.focus(); return; }
       submit.disabled = true;
       error.classList.add('hidden');
       try {
-        const payload = { username: username.value.trim(), password: password.value };
+        const payload = { username: username.value.trim(), password: password.value,
+          remember: isLogin ? remember.checked : true };
         if (!isLogin) payload.email = email.value.trim();
         const d = await api(isLogin ? '/auth/login' : '/auth/register',
           { method: 'POST', body: payload });
@@ -1247,7 +1275,7 @@ function openAuthModal(mode = 'login') {
           onclick: () => { current = 'login'; draw(); } }, 'تسجيل الدخول'),
         el('button', { type: 'button', class: 'auth-tab' + (!isLogin ? ' active' : ''),
           onclick: () => { current = 'register'; draw(); } }, 'حساب جديد')),
-      error, username, isLogin ? null : email, password, submit,
+      error, username, isLogin ? null : email, passwordWrap, rememberRow, submit,
       isLogin ? el('button', { type: 'button', class: 'auth-forgot',
         onclick: () => drawForgot(username.value.trim()) }, 'نسيت كلمة المرور؟') : null,
       el('p', { class: 'modal-note' }, isLogin

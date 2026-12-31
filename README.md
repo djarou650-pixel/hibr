@@ -357,3 +357,29 @@ $env:JAVA_HOME = "C:\Program Files\Microsoft\jdk-17.0.20.8-hotspot"
 ## السياسة — https://hibr.onrender.com/privacy
 
 يشرح حِبْر البيانات التي يخزّنها (قائمة المكتبة، تقدّم القراءة، الإعدادات، الأغلفة وصفحات الفصول) ولماذا يُرسل نص الحوارات إلى مزوّد الترجمة، وملاحظة أن المحتوى مملوك لأصحابه.
+
+## ⚠️ الحسابات تختفي؟ قاعدة البيانات الدائمة (إلزامي على Render)
+
+على Render المجاني القرص **مؤقت**: أي ملف (ومنها قاعدة SQLite الافتراضية
+`data/hibr.db`) يُمسح مع كل نشر أو إعادة تشغيل، فتختفي الحسابات والمكتبة
+والتقدم وكأن المستخدم لم يسجل أبدًا. `HIBR_PERSIST_BLOBS=1` وحده لا يكفي،
+لأنه ينسخ الملفات داخل نفس قاعدة البيانات المؤقتة.
+
+الحل: PostgreSQL دائمة، والموقع يقرأ `DATABASE_URL` أو `HIBR_DATABASE_URL`
+(أيّهما وُجد). تحقق من `GET /api/health`: يجب أن ترى
+`"db": "postgres", "db_persistent": true`.
+
+### الخيار أ — Render Postgres (مجاني)
+1. Render ← **New +** ← **Postgres** ← الاسم `hibr-db` ← خطة **Free** ← Create.
+   (قاعدة Render المجانية تنتهي بعد 30 يومًا حاليًا؛ للاستمرار الطويل
+   استخدم الخيار ب.)
+2. افتح خدمة **hibr** ← **Environment** ← أضف متغيرًا:
+   `DATABASE_URL` = قيمة **Internal Database URL** من صفحة القاعدة.
+3. **Save, rebuild, and deploy**، ثم افتح `/api/health` وتأكد من
+   `db_persistent: true`. أنشئ حسابك من جديد مرة أخيرة — بعدها يبقى.
+
+### الخيار ب — Neon (مجاني ودائم، الموصى به)
+1. أنشئ حسابًا على neon.tech وأنشئ مشروعًا (Postgres).
+2. انسخ **Connection string** (يبدأ بـ `postgresql://`).
+3. في Render ← خدمة hibr ← Environment: أضف `DATABASE_URL` = الرابط المنسوخ،
+   واحفظ وانشر، وتحقق من `/api/health` كما سبق.

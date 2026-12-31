@@ -54,7 +54,13 @@ async def lifespan(_app: FastAPI):
     except Exception:  # noqa: BLE001 - push must never block startup
         logger.warning("VAPID key setup failed at startup", exc_info=True)
     pipeline.start_background()
-    logger.info("Hibr backend ready (data dir: %s)", pipeline.CHAPTERS_DIR.parent)
+    if IS_SQLITE and os.getenv("RENDER"):
+        logger.warning(
+            "DATABASE IS EPHEMERAL SQLITE on Render: accounts, library and "
+            "progress will be LOST on every deploy/restart. Set DATABASE_URL "
+            "(or HIBR_DATABASE_URL) to a PostgreSQL connection string "
+            "(Render Postgres / Neon) to make accounts permanent.")
+    logger.info("Hibr backend ready (db: %s)", "sqlite" if IS_SQLITE else "postgres")
     try:
         yield
     finally:
@@ -79,6 +85,14 @@ _PIN_EXEMPT = {"/api/health", "/api/ping", "/api/cron/poll", "/api/auth/register
                "/api/auth/verify-email", "/api/auth/resend-code",
                "/api/auth/forgot-password", "/api/auth/reset-password",
                "/api/push/vapid-public-key"}
+
+
+@app.middleware("http")
+async def _auth_no_store(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/auth/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.middleware("http")
@@ -620,6 +634,7 @@ class AuthBody(BaseModel):
     username: str = ""
     password: str = ""
     email: Optional[str] = None
+    remember: bool = True
 
 
 class VerifyEmailBody(BaseModel):
@@ -756,7 +771,10 @@ class AutostartBody(BaseModel):
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"ok": True, "app": "hibr", "mode": "arabic-lite", "source": "asq"}
+    persistent = not IS_SQLITE
+    return {"ok": True, "app": "hibr", "mode": "arabic-lite", "source": "asq",
+            "db": "postgres" if persistent else "sqlite",
+            "db_persistent": persistent}
 
 
 @app.get("/api/ping")
@@ -794,7 +812,7 @@ def auth_register(body: AuthBody) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     with session_scope() as s:
-        if s.scalar(select(models.User).where(models.User.username == username)) is not None:
+        if s.scalar(select(models.User).where(func.lower(models.User.username) == username.lower())) is not None:
             raise HTTPException(status_code=409, detail="اسم المستخدم مستخدم بالفعل، جرّب اسمًا آخر")
         if s.scalar(select(models.User).where(models.User.email == email)) is not None:
             raise HTTPException(status_code=409, detail="هذا البريد مسجل بالفعل، سجّل الدخول به")
@@ -816,7 +834,7 @@ def auth_login(body: AuthBody) -> dict:
     with session_scope() as s:
         user = s.scalar(
             select(models.User).where(
-                or_(models.User.username == identifier,
+                or_(func.lower(models.User.username) == identifier.lower(),
                     models.User.email == identifier.lower())
             )
         )
@@ -827,7 +845,7 @@ def auth_login(body: AuthBody) -> dict:
             if user.ban_reason:
                 detail += f" السبب: {user.ban_reason}"
             raise HTTPException(status_code=403, detail=detail)
-        token = auth.create_session(s, user)
+        token = auth.create_session(s, user, days=90 if body.remember else 1)
         return {"token": token, "user": _serialize_user(s, user)}
 
 
@@ -901,7 +919,7 @@ def _user_by_identifier(session, identifier: str) -> models.User | None:
         return None
     return session.scalar(
         select(models.User).where(
-            or_(models.User.username == value, models.User.email == value.lower())
+            or_(func.lower(models.User.username) == value.lower(), models.User.email == value.lower())
         )
     )
 
