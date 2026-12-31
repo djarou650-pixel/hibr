@@ -78,6 +78,43 @@ python run.py
   إلى قسم «بلاغات التعليقات» في الملف الشخصي للمشرف، فيتجاهل البلاغ
   أو يحذف التعليق أو يحظر كاتبه.
 
+## الاكتشاف والتصنيفات والتقييمات والصفحات الثابتة
+
+- **عدّاد مشاهدات وتصنيفات:** فتح صفحة عمل (`GET /api/library/{id}`)
+  يزيد عدّادًا يوميًا مجمعًا في جدول `manga_views` (صف لكل عمل/يوم،
+  بلا تتبع للمستخدم أو الجهاز). `GET /api/rankings?period=daily|weekly|all`
+  يعيد الأكثر مشاهدة مع `rank` و`views` و`views_total`؛ إن لم توجد
+  مشاهدات في الفترة يرجع لترتيب الشعبية من المصدر ثم للأعمال
+  المعروفة، مع `fallback: true` بصراحة.
+- **تقييم بالنجوم:** `GET/POST/DELETE /api/manga/{id}/rating`
+  (التقييم لحساب مسجل، 1–5، تقييم واحد لكل قارئ/عمل ويُحدَّث عند
+  إعادة التقييم). الاستجابة: `average` و`count` و`my_rating`، وتظهر
+  أيضًا في صفحة العمل (`rating` + `rating_average/rating_count/views`)
+  وعلى بطاقات الرئيسية/الاكتشاف/التصنيفات.
+- **اكتشاف:** `GET /api/discover?genre=&status=ongoing|completed|hiatus&sort=popular|latest|az|rating&year=&page=&per_page=`
+  — فلاتر التصنيف/الحالة/السنة تعمل على الأعمال المعروفة محليًا
+  (`scope: "known"`) لأن بطاقات تصفح المصدر بلا هذه البيانات،
+  والتصفح دون فلاتر يدمج ترتيب المصدر مع الأعمال المعروفة
+  (`scope: "known+source"`، وكل عنصر فيه `known`). الترقيم دقيق
+  (`total/total_pages/has_next`)، ومعه قوائم `genres/years/statuses`
+  لبناء واجهة الفلاتر. قسم **المكتملة** يأتي أيضًا في `/api/home`
+  (مفتاح `completed`، من الأعمال المعروفة دون نداء مصدر إضافي).
+- **أحدث الفصول:** `GET /api/latest-chapters?limit=` أحدث الفصول عبر
+  الأعمال المعروفة مع `timestamp` و`time_ago` بالعربية و`seconds_ago`.
+- **أعمال مشابهة:** `GET /api/manga/{id}/similar` بتصنيفات مشتركة
+  (`basis: "tags"` مع `shared_tags/score`)، وبديلها الأكثر مشاهدة
+  (`basis: "popular"`).
+- **سجل القراءة:** `GET /api/me/history` الموجود يكفي (أعمال بدأها
+  الحساب + أكمل القراءة).
+- **إحصائيات المشرف:** `GET /api/admin/stats` (نفس قاعدة المشرف:
+  `HIBR_ADMIN_USERNAME` أو أول حساب) — مستخدمون/محظورون/مؤكدو البريد،
+  تعليقات وبلاغات معلقة، مكتبات ومفضلة، تقييمات، مشاهدات
+  اليوم/الأسبوع/الإجمالي، وأكثر 5 أعمال مشاهدة.
+- **صفحات ثابتة عربية داكنة** بهوية الموقع وروابط تذييل:
+  `/about` و`/privacy` و`/dmca` و`/contact` (تُولَّد في الخادم،
+  بلا ملفات HTML إضافية). صفحة حقوق النشر فيها بريد طلبات الإزالة
+  `hibr.manga@gmail.com` وإقرار صريح بعدم ادعاء ملكية الأعمال.
+
 ### تفعيل إرسال البريد على Render (Brevo API)
 
 بدون هذه المتغيرات يعمل التسجيل لكن البريد يبقى غير مؤكد ولا تُرسل رموز
@@ -145,7 +182,7 @@ manga-flow/
 ├── backend/                   # FastAPI backend
 │   ├── app/                   # main.py, pipeline.py, asq.py, blobstore.py, models.py, database.py, mangadex.py, translator.py, glossary.py
 │   └── assets/fonts/          # خطوط Amiri للترجمة
-├── frontend/                  # الواجهة الويب (index.html, app.js, styles.css, sw.js, manifest.webmanifest, privacy.html)
+├── frontend/                  # الواجهة الويب (index.html, app.js, styles.css, sw.js, manifest.webmanifest, icon-192.png, icon-512.png)
 ├── android/                   # تطبيق Android (HibrActivity.java, AndroidManifest.xml, assets/)
 ├── tests/test_hibr.py         # الاختبارات
 └── data/                      # مجلد البيانات المحلية
@@ -275,11 +312,26 @@ jobs:
   `manifest.webmanifest`. بعض منصات المشاركة تتجاهل صورة SVG في
   المعاينة فتظهر البطاقة نصية فقط.
 - `frontend/manifest.webmanifest`: اسم حِبْر، `lang: ar` و`dir: rtl`،
-  `display: standalone`، ألوان مطابقة للموقع، وأيقونات SVG.
-  ملاحظة: بعض إصدارات Chrome تشترط أيقونات PNG بحجم 192/512 لعرض
-  زر التثبيت؛ أضفها لاحقًا إن لزم (الموقع يعمل بدونها).
+  `display: standalone`، ألوان مطابقة للموقع، وأيقونات PNG حقيقية
+  `icon-192.png` و`icon-512.png` (الثانية `any` + `maskable`) إضافة
+  لأيقونة SVG — شرط Chrome لزر التثبيت مستوفى. الأيقونات مولّدة
+  برمجيًا بمكتبة Python القياسية فقط (قطرة حبر كريمية على أحمر
+  العلامة) بلا PIL أو أصول خارجية.
+- `frontend/sw.js`: عامل خدمة بكاش مُصدَّر (`hibr-shell-v1` /
+  `hibr-runtime-v1`، تُحذف الكاشات القديمة عند التفعيل). الصفحات
+  و`/api/*` بطريقة **network-first** فلا تعلق التحديثات، والأصول
+  الثابتة stale-while-revalidate، ولا تُحفظ إلا قوائم API العامة
+  كبديل دون اتصال (لا `/api/home` ولا بيانات الحساب). عند تغيير
+  هيكل الواجهة ارفع `CACHE_VERSION`. التسجيل من الواجهة:
+  `navigator.serviceWorker.register('/sw.js')`.
+- `GET /sitemap.xml` (الرئيسية + الصفحات الثابتة + روابط الأعمال
+  المعروفة `/#/manga/{id}` مع `lastmod`) و`GET /robots.txt`
+  (يسمح بالكل ويمنع `/api/` ويشير لخريطة الموقع)؛ عنوان الأساس من
+  `HIBR_PUBLIC_URL` إن ضُبط وإلا من الطلب.
 - الخادم يقدّم `/manifest.webmanifest` و`/favicon.svg` و`/favicon.ico`
-  بمسارات صريحة في `backend/app/main.py` لضمان نوع المحتوى الصحيح.
+  و`/sw.js` (مع `Cache-Control: no-cache`) و`/icon-192.png` و
+  `/icon-512.png` بمسارات صريحة في `backend/app/main.py` لضمان نوع
+  المحتوى الصحيح.
 
 ## الاختبارات
 

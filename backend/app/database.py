@@ -100,9 +100,17 @@ def run_migrations() -> None:
 
 
     # Unique email + notification dedupe (NULLs stay distinct on both engines).
+    # manga_views / ratings are new tables made by create_all (called before
+    # run_migrations in the lifespan); these indexes also cover databases
+    # where the tables were created without them. Guarded: if a table does
+    # not exist yet the statement is skipped and retried next startup.
     for stmt in (
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON users (email)",
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_notif_user_dedupe ON notifications (user_id, dedupe_key)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_manga_view_day ON manga_views (manga_id, day)",
+        "CREATE INDEX IF NOT EXISTS ix_manga_views_day ON manga_views (day)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_rating_user_manga ON ratings (user_id, manga_id)",
+        "CREATE INDEX IF NOT EXISTS ix_ratings_manga ON ratings (manga_id)",
     ):
         try:
             with engine.begin() as conn:

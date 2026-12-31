@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import html as _html
 import io
 import json
 import logging
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import zipfile
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
@@ -24,7 +25,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from . import asq, auth, blobstore, mailer, models, pipeline
@@ -294,6 +295,127 @@ def _serialize_manga_brief(manga: models.Manga) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Views + ratings (aggregate counters; no per-user view tracking)
+# ---------------------------------------------------------------------------
+
+def _today_utc() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def _record_view(manga_id: str) -> None:
+    """Increment today's view counter. Best-effort: never breaks the page."""
+    day = _today_utc()
+    try:
+        with session_scope() as s:
+            updated = s.execute(
+                update(models.MangaView)
+                .where(models.MangaView.manga_id == manga_id,
+                       models.MangaView.day == day)
+                .values(count=models.MangaView.count + 1)
+            ).rowcount
+            if not updated:
+                s.add(models.MangaView(manga_id=manga_id, day=day, count=1))
+    except IntegrityError:
+        # Concurrent first view of the day won the insert; count ours too.
+        try:
+            with session_scope() as s:
+                s.execute(
+                    update(models.MangaView)
+                    .where(models.MangaView.manga_id == manga_id,
+                           models.MangaView.day == day)
+                    .values(count=models.MangaView.count + 1)
+                )
+        except Exception:  # noqa: BLE001
+            logger.warning("view count retry failed for %s", manga_id, exc_info=True)
+    except Exception:  # noqa: BLE001
+        logger.warning("view count failed for %s", manga_id, exc_info=True)
+
+
+def _rating_map(session, manga_ids) -> dict[str, tuple[float | None, int]]:
+    """{manga_id: (average|None, count)} for the given ids (one query)."""
+    ids = [i for i in dict.fromkeys(manga_ids or []) if i]
+    if not ids:
+        return {}
+    rows = session.execute(
+        select(models.Rating.manga_id, func.avg(models.Rating.score),
+               func.count(models.Rating.id))
+        .where(models.Rating.manga_id.in_(ids))
+        .group_by(models.Rating.manga_id)
+    )
+    return {mid: (round(float(avg), 2) if avg is not None else None, int(n))
+            for mid, avg, n in rows}
+
+
+def _views_map(session, manga_ids, since_day: date | None = None) -> dict[str, int]:
+    ids = [i for i in dict.fromkeys(manga_ids or []) if i]
+    if not ids:
+        return {}
+    query = (
+        select(models.MangaView.manga_id, func.sum(models.MangaView.count))
+        .where(models.MangaView.manga_id.in_(ids))
+        .group_by(models.MangaView.manga_id)
+    )
+    if since_day is not None:
+        query = query.where(models.MangaView.day >= since_day)
+    return {mid: int(total or 0) for mid, total in session.execute(query)}
+
+
+def _rating_summary(session, manga_id: str, user_id: int | None = None) -> dict:
+    average, count = _rating_map(session, [manga_id]).get(manga_id, (None, 0))
+    my_rating = None
+    if user_id:
+        my_rating = session.scalar(
+            select(models.Rating.score).where(
+                models.Rating.user_id == user_id,
+                models.Rating.manga_id == manga_id,
+            )
+        )
+    return {"average": average, "count": count,
+            "my_rating": int(my_rating) if my_rating is not None else None}
+
+
+def _attach_card_stats(session, items: list[dict]) -> list[dict]:
+    """Add rating_average / rating_count / views to card dicts in place."""
+    ids = [i.get("id") for i in items if isinstance(i, dict) and i.get("id")]
+    ratings = _rating_map(session, ids)
+    views = _views_map(session, ids)
+    for item in items:
+        average, count = ratings.get(item.get("id"), (None, 0))
+        item["rating_average"] = average
+        item["rating_count"] = count
+        item.setdefault("views", views.get(item.get("id"), 0))
+    return items
+
+
+def _chapter_count_map(session, manga_ids) -> dict[str, int]:
+    ids = [i for i in dict.fromkeys(manga_ids or []) if i]
+    if not ids:
+        return {}
+    rows = session.execute(
+        select(models.Chapter.manga_id, func.count(models.Chapter.id))
+        .where(models.Chapter.manga_id.in_(ids))
+        .group_by(models.Chapter.manga_id)
+    )
+    return {mid: int(n) for mid, n in rows}
+
+
+def _known_manga(session) -> list[models.Manga]:
+    """Every manga row we know about (added/synced at least once), asq only."""
+    return [m for m in session.scalars(select(models.Manga))
+            if pipeline._manga_source(m) == "asq"]
+
+
+def _card_from_manga(manga: models.Manga, library_ids: set,
+                     chapters_count: int | None = None) -> dict:
+    card = _serialize_manga_brief(manga)
+    card["in_library"] = manga.id in library_ids
+    card["known"] = True
+    if chapters_count is not None:
+        card["chapters_count"] = chapters_count
+    return card
+
+
 def _cache_flags() -> dict:
     """Aggregate cached/stale info from source fetches in this request.
 
@@ -335,8 +457,13 @@ def _manga_detail(manga_id: str, request: Request | None = None) -> dict:
         read_ids = {cid for cid, pr in progress.items() if pr.read} if user else {c.id for c in chapters if c.read}
         unread = sum(1 for c in chapters if c.id not in read_ids)
         data = _serialize_manga_brief(manga)
+        rating = _rating_summary(s, manga_id, user.id if user else None)
         data.update(
             {
+                "rating": rating,
+                "rating_average": rating["average"],
+                "rating_count": rating["count"],
+                "views": _views_map(s, [manga_id]).get(manga_id, 0),
                 "description": manga.description,
                 "original_language": manga.original_language,
                 "last_new_chapter_at": _iso(manga.last_new_chapter_at),
@@ -473,6 +600,11 @@ class ProfileBody(BaseModel):
 class CommentBody(BaseModel):
     body: str
     chapter_id: Optional[int] = None
+
+
+class RatingBody(BaseModel):
+    score: Optional[int] = None
+    rating: Optional[int] = None  # alias accepted for convenience
 
 
 class ReportBody(BaseModel):
@@ -972,6 +1104,21 @@ def home(request: Request) -> dict:
             for tag in item.get("tags") or []:
                 if tag not in genres:
                     genres.append(tag)
+        # Completed section comes from known manga (no extra source call).
+        completed_rows = [m for m in _known_manga(s) if m.status == "completed"]
+        completed_views = _views_map(s, [m.id for m in completed_rows])
+        completed_rows.sort(
+            key=lambda m: (completed_views.get(m.id, 0),
+                           m.last_new_chapter_at or m.added_at or datetime.min),
+            reverse=True,
+        )
+        chapter_counts = _chapter_count_map(s, [m.id for m in completed_rows[:18]])
+        completed = [
+            _card_from_manga(m, library_ids, chapter_counts.get(m.id, 0))
+            for m in completed_rows[:18]
+        ]
+        _attach_card_stats(s, completed)
+        _attach_card_stats(s, library["items"])
     popular, latest, source_error = [], [], None
     asq.drain_fetch_metas()
     try:
@@ -984,12 +1131,16 @@ def home(request: Request) -> dict:
         source_error = source_error or str(exc)
     if not popular:
         popular = latest
+    with session_scope() as s:
+        _attach_card_stats(s, popular)
+        _attach_card_stats(s, latest)
     favorites = [i for i in library["items"] if i.get("favorite")]
     return {
         "user": library["user"],
         "featured": popular[:5],
         "popular": popular,
         "latest": latest,
+        "completed": completed,
         "continue": library["continue"],
         "library": library["items"][:18],
         "favorites": favorites[:18],
@@ -999,9 +1150,535 @@ def home(request: Request) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Rankings, ratings, discovery, latest chapters, similar, admin stats
+# ---------------------------------------------------------------------------
+
+_RANKING_PERIODS = {"daily": 0, "weekly": 6, "all": None}  # days back, inclusive
+
+
+@app.get("/api/rankings")
+def rankings(request: Request, period: str = Query(default="daily"),
+             limit: int = Query(default=20, ge=1, le=50)) -> dict:
+    """Most-viewed manga for today / last 7 days / all time.
+
+    Falls back to the source's popular ordering (then to known manga)
+    when nothing has been viewed in the period yet; ``fallback`` says so.
+    """
+    period = (period or "daily").strip().lower()
+    if period not in _RANKING_PERIODS:
+        raise HTTPException(status_code=400,
+                            detail="الفترة يجب أن تكون daily أو weekly أو all")
+    days_back = _RANKING_PERIODS[period]
+    since = None if days_back is None else _today_utc() - timedelta(days=days_back)
+    with session_scope() as s:
+        user = _current_user(s, request)
+        library_ids = (
+            set(s.scalars(select(models.UserManga.manga_id)
+                          .where(models.UserManga.user_id == user.id)))
+            if user else set()
+        )
+        query = (
+            select(models.MangaView.manga_id,
+                   func.sum(models.MangaView.count).label("views"))
+            .join(models.Manga, models.Manga.id == models.MangaView.manga_id)
+            .group_by(models.MangaView.manga_id)
+            .order_by(func.sum(models.MangaView.count).desc())
+            .limit(limit)
+        )
+        if since is not None:
+            query = query.where(models.MangaView.day >= since)
+        ranked = [(mid, int(v or 0)) for mid, v in s.execute(query) if v]
+        items: list[dict] = []
+        if ranked:
+            mangas = {m.id: m for m in s.scalars(
+                select(models.Manga).where(
+                    models.Manga.id.in_([mid for mid, _ in ranked])))}
+            counts = _chapter_count_map(s, list(mangas))
+            totals = _views_map(s, list(mangas))
+            for mid, views in ranked:
+                manga = mangas.get(mid)
+                if manga is None or pipeline._manga_source(manga) != "asq":
+                    continue
+                card = _card_from_manga(manga, library_ids, counts.get(mid, 0))
+                card["views"] = views
+                card["views_total"] = totals.get(mid, views)
+                items.append(card)
+            _attach_card_stats(s, items)  # keeps period views (setdefault)
+            for rank, card in enumerate(items, 1):
+                card["rank"] = rank
+            return {"period": period, "items": items, "fallback": False,
+                    "source": "views"}
+    # No views in this period yet: popular ordering from the source.
+    asq.drain_fetch_metas()
+    source_error = None
+    try:
+        items = _home_items(asq.browse_ordered("views", limit=limit), library_ids)
+    except asq.AsqError as exc:
+        source_error = str(exc)
+        items = []
+    if not items:
+        with session_scope() as s:
+            known = _known_manga(s)
+            totals = _views_map(s, [m.id for m in known])
+            known.sort(key=lambda m: (totals.get(m.id, 0),
+                                      m.added_at or datetime.min), reverse=True)
+            counts = _chapter_count_map(s, [m.id for m in known[:limit]])
+            items = [_card_from_manga(m, library_ids, counts.get(m.id, 0))
+                     for m in known[:limit]]
+    with session_scope() as s:
+        _attach_card_stats(s, items)
+        known_ids = set(s.scalars(select(models.Manga.id).where(
+            models.Manga.id.in_([i["id"] for i in items])))) if items else set()
+        period_views = {}
+        if since is not None:
+            period_views = _views_map(s, [i["id"] for i in items], since_day=since)
+    for rank, card in enumerate(items, 1):
+        card["rank"] = rank
+        card.setdefault("known", card["id"] in known_ids)
+        card["views_total"] = card.get("views", 0)
+        card["views"] = period_views.get(card["id"], 0) if since is not None \
+            else card["views_total"]
+    return {"period": period, "items": items, "fallback": True,
+            "source": "popular", "source_error": source_error, **_cache_flags()}
+
+
+def _rating_payload(session, manga_id: str, user_id: int | None) -> dict:
+    summary = _rating_summary(session, manga_id, user_id)
+    return {"manga_id": manga_id, **summary, "rating": summary}
+
+
+@app.get("/api/manga/{manga_id}/rating")
+def get_rating(manga_id: str, request: Request) -> dict:
+    with session_scope() as s:
+        if s.get(models.Manga, manga_id) is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة")
+        user = _current_user(s, request)
+        return _rating_payload(s, manga_id, user.id if user else None)
+
+
+@app.post("/api/manga/{manga_id}/rating")
+def post_rating(manga_id: str, body: RatingBody, request: Request) -> dict:
+    score = body.score if body.score is not None else body.rating
+    if isinstance(score, bool) or not isinstance(score, int) or not 1 <= score <= 5:
+        raise HTTPException(status_code=400,
+                            detail="التقييم يجب أن يكون عددًا من 1 إلى 5 نجوم")
+    with session_scope() as s:
+        user = _require_user(s, request)
+        if user.is_banned:
+            raise HTTPException(status_code=403, detail=auth.BANNED_MESSAGE)
+        if s.get(models.Manga, manga_id) is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة")
+        row = s.scalar(select(models.Rating).where(
+            models.Rating.user_id == user.id,
+            models.Rating.manga_id == manga_id))
+        if row is None:
+            s.add(models.Rating(user_id=user.id, manga_id=manga_id, score=score))
+        else:
+            row.score = score
+            row.updated_at = models.utcnow()
+        s.flush()
+        return _rating_payload(s, manga_id, user.id)
+
+
+@app.delete("/api/manga/{manga_id}/rating")
+def delete_rating(manga_id: str, request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        row = s.scalar(select(models.Rating).where(
+            models.Rating.user_id == user.id,
+            models.Rating.manga_id == manga_id))
+        if row is not None:
+            s.delete(row)
+            s.flush()
+        return _rating_payload(s, manga_id, user.id)
+
+
+_STATUS_ALIASES = {
+    "ongoing": "ongoing", "مستمرة": "ongoing", "مستمر": "ongoing",
+    "completed": "completed", "complete": "completed",
+    "مكتملة": "completed", "مكتمل": "completed", "منتهية": "completed",
+    "hiatus": "hiatus", "متوقفة": "hiatus", "متوقف": "hiatus",
+}
+_STATUS_LABELS = {"ongoing": "مستمرة", "completed": "مكتملة", "hiatus": "متوقفة"}
+_DISCOVER_SORTS = {"popular", "latest", "az", "rating"}
+_DISCOVER_SOURCE_ORDER = {"popular": "views", "latest": "latest", "az": "alphabet"}
+
+
+@app.get("/api/discover")
+def discover(request: Request,
+             genre: str = Query(default="", max_length=60),
+             status: str = Query(default="", max_length=30),
+             sort: str = Query(default="popular"),
+             year: int | None = Query(default=None, ge=1900, le=2100),
+             page: int = Query(default=1, ge=1),
+             per_page: int = Query(default=24, ge=1, le=60)) -> dict:
+    """Browse/filter manga: known manga plus the source's browse list.
+
+    Genre/status/year filters only exist for known manga (the source
+    browse cards carry no such metadata), so a filtered request is
+    honestly scoped to known manga; unfiltered popular/latest/az merge
+    the source ordering with known cards. Pagination totals are exact
+    for the merged list being paged.
+    """
+    sort = (sort or "popular").strip().lower()
+    if sort not in _DISCOVER_SORTS:
+        raise HTTPException(status_code=400,
+                            detail="الترتيب يجب أن يكون popular أو latest أو az أو rating")
+    genre = (genre or "").strip()
+    status_norm = _STATUS_ALIASES.get((status or "").strip().lower())
+    if (status or "").strip() and status_norm is None:
+        raise HTTPException(status_code=400,
+                            detail="الحالة يجب أن تكون ongoing أو completed أو hiatus")
+    filtered = bool(genre or status_norm or year)
+
+    with session_scope() as s:
+        user = _current_user(s, request)
+        library_ids = (
+            set(s.scalars(select(models.UserManga.manga_id)
+                          .where(models.UserManga.user_id == user.id)))
+            if user else set()
+        )
+        known = _known_manga(s)
+        genre_counts: dict[str, int] = {}
+        for manga in known:
+            for tag in _parse_tags(manga.tags):
+                genre_counts[tag] = genre_counts.get(tag, 0) + 1
+        years = sorted({m.year for m in known if m.year}, reverse=True)
+        status_counts = {key: sum(1 for m in known if m.status == key)
+                         for key in _STATUS_LABELS}
+
+        def matches(manga: models.Manga) -> bool:
+            if status_norm and manga.status != status_norm:
+                return False
+            if year and manga.year != year:
+                return False
+            if genre:
+                wanted = genre.casefold()
+                if not any(wanted == tag.casefold() or wanted in tag.casefold()
+                           for tag in _parse_tags(manga.tags)):
+                    return False
+            return True
+
+        chosen = [m for m in known if matches(m)]
+        counts = _chapter_count_map(s, [m.id for m in chosen])
+        cards = {m.id: _card_from_manga(m, library_ids, counts.get(m.id, 0))
+                 for m in chosen}
+        known_by_id = {m.id: m for m in chosen}
+        _attach_card_stats(s, list(cards.values()))
+        library_counts = {
+            mid: int(n) for mid, n in s.execute(
+                select(models.UserManga.manga_id, func.count(models.UserManga.id))
+                .group_by(models.UserManga.manga_id))
+        }
+
+    source_items: list[dict] = []
+    source_error = None
+    if not filtered and sort in _DISCOVER_SOURCE_ORDER:
+        asq.drain_fetch_metas()
+        try:
+            source_items = _home_items(
+                asq.browse_ordered(_DISCOVER_SOURCE_ORDER[sort], limit=60),
+                library_ids)
+        except asq.AsqError as exc:
+            source_error = str(exc)
+
+    items: list[dict] = []
+    seen: set[str] = set()
+    for raw in source_items:
+        mid = raw.get("id")
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        if mid in cards:
+            card = cards[mid]
+            if not card.get("cover_url") and raw.get("cover_remote"):
+                card["cover_url"] = f"/api/covers/{mid}"
+            items.append(card)
+        else:
+            raw = dict(raw)
+            raw["known"] = False
+            raw["chapters_count"] = None
+            items.append(raw)
+    rest = [cards[mid] for mid in cards if mid not in seen]
+
+    def title_key(card: dict) -> str:
+        return (card.get("title_ar") or card.get("title") or "").casefold()
+
+    if sort == "az":
+        items = sorted(items + rest, key=title_key)
+    elif sort == "rating":
+        items = sorted(
+            rest,
+            key=lambda c: (c.get("rating_average") is not None,
+                           c.get("rating_average") or 0,
+                           c.get("rating_count") or 0,
+                           c.get("views") or 0),
+            reverse=True,
+        )
+    elif source_items:
+        # Source order first (its popular/latest ranking), then the rest
+        # of the known manga by our own views / recency.
+        if sort == "popular":
+            rest.sort(key=lambda c: (c.get("views") or 0,
+                                     library_counts.get(c["id"], 0)), reverse=True)
+        else:
+            rest.sort(key=lambda c: (known_by_id[c["id"]].last_new_chapter_at
+                                     or known_by_id[c["id"]].added_at
+                                     or datetime.min), reverse=True)
+        items = items + rest
+    elif sort == "popular":
+        items = sorted(rest, key=lambda c: (c.get("views") or 0,
+                                            library_counts.get(c["id"], 0),
+                                            c.get("rating_count") or 0),
+                       reverse=True)
+    else:  # latest, known only
+        items = sorted(rest, key=lambda c: (known_by_id[c["id"]].last_new_chapter_at
+                                            or known_by_id[c["id"]].added_at
+                                            or datetime.min), reverse=True)
+
+    with session_scope() as s:
+        _attach_card_stats(s, [i for i in items if not i.get("known")])
+
+    total = len(items)
+    total_pages = (total + per_page - 1) // per_page if total else 0
+    start = (page - 1) * per_page
+    return {
+        "items": items[start:start + per_page],
+        "page": page,
+        "per_page": per_page,
+        "total": total,
+        "total_pages": total_pages,
+        "has_next": page < total_pages,
+        "has_prev": page > 1 and total_pages > 0,
+        "sort": sort,
+        "filters": {"genre": genre or None, "status": status_norm, "year": year},
+        "scope": "known" if filtered or sort == "rating" else "known+source",
+        "genres": [{"name": name, "count": n} for name, n in
+                   sorted(genre_counts.items(), key=lambda kv: (-kv[1], kv[0]))],
+        "genre_names": sorted(genre_counts, key=lambda g: (-genre_counts[g], g)),
+        "years": years,
+        "statuses": [{"value": key, "label": label,
+                      "count": status_counts.get(key, 0)}
+                     for key, label in _STATUS_LABELS.items()],
+        "source_error": source_error,
+        **_cache_flags(),
+    }
+
+
+def _time_ago_ar(dt: datetime | None) -> tuple[str | None, int | None]:
+    if dt is None:
+        return None, None
+    seconds = max(0, int((models.utcnow() - dt).total_seconds()))
+
+    def unit(value: int, one: str, two: str, few: str, many: str) -> str:
+        if value == 1:
+            return f"منذ {one}"
+        if value == 2:
+            return f"منذ {two}"
+        if 3 <= value <= 10:
+            return f"منذ {value} {few}"
+        return f"منذ {value} {many}"
+
+    if seconds < 60:
+        return "الآن", seconds
+    minutes = seconds // 60
+    if minutes < 60:
+        return unit(minutes, "دقيقة", "دقيقتين", "دقائق", "دقيقة"), seconds
+    hours = minutes // 60
+    if hours < 24:
+        return unit(hours, "ساعة", "ساعتين", "ساعات", "ساعة"), seconds
+    days = hours // 24
+    if days < 7:
+        return unit(days, "يوم", "يومين", "أيام", "يومًا"), seconds
+    if days < 30:
+        return unit(days // 7, "أسبوع", "أسبوعين", "أسابيع", "أسبوعًا"), seconds
+    if days < 365:
+        return unit(days // 30, "شهر", "شهرين", "أشهر", "شهرًا"), seconds
+    return unit(days // 365, "سنة", "سنتين", "سنوات", "سنة"), seconds
+
+
+@app.get("/api/latest-chapters")
+def latest_chapters(request: Request,
+                    limit: int = Query(default=30, ge=1, le=100)) -> dict:
+    """Newest chapters across known manga, with time-ago data."""
+    with session_scope() as s:
+        user = _current_user(s, request)
+        library_ids = (
+            set(s.scalars(select(models.UserManga.manga_id)
+                          .where(models.UserManga.user_id == user.id)))
+            if user else set()
+        )
+        when = func.coalesce(models.Chapter.publish_at, models.Chapter.created_at)
+        rows = list(s.execute(
+            select(models.Chapter, models.Manga)
+            .join(models.Manga, models.Manga.id == models.Chapter.manga_id)
+            .order_by(when.desc(), models.Chapter.id.desc())
+            .limit(limit * 2)  # headroom to drop non-asq rows below
+        ))
+        items = []
+        for chapter, manga in rows:
+            if pipeline._manga_source(manga) != "asq":
+                continue
+            stamp = chapter.publish_at or chapter.created_at
+            time_ago, seconds_ago = _time_ago_ar(stamp)
+            items.append({
+                "chapter_id": chapter.id,
+                "manga_id": manga.id,
+                "manga_title": manga.title,
+                "manga_title_ar": manga.title_ar,
+                "cover_url": f"/api/covers/{manga.id}" if manga.cover_file else None,
+                "number": chapter.number,
+                "title": chapter.title,
+                "is_new": bool(chapter.is_new),
+                "in_library": manga.id in library_ids,
+                "publish_at": _iso(chapter.publish_at),
+                "created_at": _iso(chapter.created_at),
+                "timestamp": _iso(stamp),
+                "time_ago": time_ago,
+                "seconds_ago": seconds_ago,
+            })
+            if len(items) >= limit:
+                break
+        return {"items": items, "total": len(items)}
+
+
+@app.get("/api/manga/{manga_id}/similar")
+def similar_manga(manga_id: str, request: Request,
+                  limit: int = Query(default=12, ge=1, le=24)) -> dict:
+    """Recommendations by shared tags among known manga; popular fallback."""
+    with session_scope() as s:
+        user = _current_user(s, request)
+        library_ids = (
+            set(s.scalars(select(models.UserManga.manga_id)
+                          .where(models.UserManga.user_id == user.id)))
+            if user else set()
+        )
+        target = s.get(models.Manga, manga_id)
+        target_tags = {t.casefold(): t for t in _parse_tags(target.tags)} \
+            if target is not None else {}
+        known = [m for m in _known_manga(s) if m.id != manga_id]
+        scored: list[tuple[int, models.Manga, list[str]]] = []
+        if target_tags:
+            for manga in known:
+                shared = [target_tags[t.casefold()]
+                          for t in _parse_tags(manga.tags)
+                          if t.casefold() in target_tags]
+                if shared:
+                    scored.append((len(shared), manga, shared))
+        views = _views_map(s, [m.id for m in known])
+        if scored:
+            scored.sort(key=lambda row: (row[0], views.get(row[1].id, 0)),
+                        reverse=True)
+            chosen = scored[:limit]
+            counts = _chapter_count_map(s, [m.id for _, m, _ in chosen])
+            items = []
+            for score, manga, shared in chosen:
+                card = _card_from_manga(manga, library_ids, counts.get(manga.id, 0))
+                card["shared_tags"] = shared
+                card["score"] = score
+                items.append(card)
+            _attach_card_stats(s, items)
+            return {"manga_id": manga_id, "basis": "tags", "items": items}
+        # Fallback: most-viewed known manga, then source popular.
+        known.sort(key=lambda m: (views.get(m.id, 0),
+                                  m.added_at or datetime.min), reverse=True)
+        counts = _chapter_count_map(s, [m.id for m in known[:limit]])
+        items = [_card_from_manga(m, library_ids, counts.get(m.id, 0))
+                 for m in known[:limit]]
+        _attach_card_stats(s, items)
+    if len(items) < limit:
+        asq.drain_fetch_metas()
+        try:
+            extra = _home_items(asq.browse_ordered("views", limit=limit),
+                                library_ids)
+        except asq.AsqError:
+            extra = []
+        seen = {i["id"] for i in items} | {manga_id}
+        for raw in extra:
+            if raw.get("id") and raw["id"] not in seen:
+                raw = dict(raw)
+                raw["known"] = False
+                raw["chapters_count"] = None
+                items.append(raw)
+                seen.add(raw["id"])
+            if len(items) >= limit:
+                break
+        with session_scope() as s:
+            _attach_card_stats(s, [i for i in items if not i.get("known")])
+    for card in items:
+        card.setdefault("shared_tags", [])
+        card.setdefault("score", 0)
+    return {"manga_id": manga_id, "basis": "popular", "items": items[:limit]}
+
+
+@app.get("/api/admin/stats")
+def admin_stats(request: Request) -> dict:
+    """Site counters for the admin (same is_admin rule as moderation)."""
+    with session_scope() as s:
+        _require_admin(s, request)
+
+        def count(model, *where) -> int:
+            query = select(func.count()).select_from(model)
+            for clause in where:
+                query = query.where(clause)
+            return int(s.scalar(query) or 0)
+
+        today = _today_utc()
+        week_ago = today - timedelta(days=6)
+        views_total = int(s.scalar(
+            select(func.sum(models.MangaView.count))) or 0)
+        views_today = int(s.scalar(
+            select(func.sum(models.MangaView.count))
+            .where(models.MangaView.day == today)) or 0)
+        views_week = int(s.scalar(
+            select(func.sum(models.MangaView.count))
+            .where(models.MangaView.day >= week_ago)) or 0)
+        rating_average = s.scalar(select(func.avg(models.Rating.score)))
+        top_rows = list(s.execute(
+            select(models.MangaView.manga_id,
+                   func.sum(models.MangaView.count).label("views"))
+            .group_by(models.MangaView.manga_id)
+            .order_by(func.sum(models.MangaView.count).desc())
+            .limit(5)
+        ))
+        top_manga = []
+        for mid, views in top_rows:
+            manga = s.get(models.Manga, mid)
+            if manga is not None:
+                top_manga.append({"id": mid, "title": manga.title,
+                                  "title_ar": manga.title_ar,
+                                  "views": int(views or 0)})
+        return {
+            "users": count(models.User),
+            "users_banned": count(models.User, models.User.is_banned == True),  # noqa: E712
+            "users_email_verified": count(
+                models.User, models.User.email_verified == True),  # noqa: E712
+            "manga": count(models.Manga),
+            "chapters": count(models.Chapter),
+            "comments": count(models.Comment),
+            "reports": count(models.CommentReport),
+            "reports_pending": count(
+                models.CommentReport, models.CommentReport.status == "pending"),
+            "library_entries": count(models.UserManga),
+            "favorites": count(models.UserManga,
+                               models.UserManga.favorite == True),  # noqa: E712
+            "ratings": count(models.Rating),
+            "rating_average": round(float(rating_average), 2)
+            if rating_average is not None else None,
+            "views_total": views_total,
+            "views_today": views_today,
+            "views_week": views_week,
+            "top_manga": top_manga,
+        }
+
+
 @app.get("/api/library/{manga_id}")
 def get_library_manga(manga_id: str, request: Request) -> dict:
-    return _manga_detail(manga_id, request)
+    detail = _manga_detail(manga_id, request)  # 404s for unknown manga
+    _record_view(manga_id)
+    detail["views"] = int(detail.get("views") or 0) + 1
+    return detail
 
 
 @app.patch("/api/library/{manga_id}")
@@ -2088,12 +2765,243 @@ def cron_poll(request: Request, token: str = Query(default="")) -> dict:
     return {"ok": True, **result}
 
 
-@app.get("/privacy")
+# ---------------------------------------------------------------------------
+# Static info pages (about / privacy / dmca / contact) — Arabic, dark,
+# brand-consistent, inline CSS only (no extra assets to load).
+# ---------------------------------------------------------------------------
+
+_CONTACT_EMAIL = "hibr.manga@gmail.com"
+
+_INFO_CSS = """
+*{box-sizing:border-box}
+body{margin:0;background:#171410;color:#f4ede0;line-height:1.9;
+ font-family:"IBM Plex Sans Arabic","Segoe UI",Tahoma,Arial,sans-serif}
+a{color:#e8a08c;text-decoration:none}
+a:hover{text-decoration:underline}
+header{border-bottom:3px solid #c4452d;background:#1b1916}
+.wrap{max-width:820px;margin:0 auto;padding:0 20px}
+.bar{display:flex;align-items:center;gap:14px;padding:16px 0;flex-wrap:wrap}
+.mark{width:44px;height:44px;border-radius:11px;background:#c4452d;color:#fff7ec;
+ display:inline-flex;align-items:center;justify-content:center;
+ font-size:30px;font-weight:700;line-height:1}
+.brand{color:#f4ede0;font-size:26px;font-weight:700}
+.brand small{display:block;font-size:13px;color:#c9bda6;font-weight:400}
+nav{margin-inline-start:auto;display:flex;gap:16px;flex-wrap:wrap;font-size:15px}
+nav a{color:#f4ede0}
+main{padding:36px 0 8px}
+h1{font-size:32px;margin:0 0 8px}
+h2{font-size:21px;margin:30px 0 6px;color:#fff7ec}
+p,li{color:#e6dcc8}
+.muted{color:#c9bda6}
+.card{background:#211c17;border:1px solid #3a352e;border-radius:14px;
+ padding:18px 22px;margin:18px 0}
+.mail{direction:ltr;unicode-bidi:embed;font-weight:700}
+footer{border-top:1px solid #3a352e;margin-top:44px;padding:22px 0 34px;
+ color:#c9bda6;font-size:14px}
+footer nav{margin:0 0 10px}
+"""
+
+_INFO_NAV = (
+    '<nav><a href="/">الرئيسية</a><a href="/about">من نحن</a>'
+    '<a href="/privacy">سياسة الخصوصية</a><a href="/dmca">حقوق النشر</a>'
+    '<a href="/contact">اتصل بنا</a></nav>'
+)
+
+
+def _info_page(title: str, heading: str, body: str) -> Response:
+    page = f"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="theme-color" content="#1b1916" />
+<meta name="description" content="{_html.escape(title)} — حِبْر، مكتبتك من المانغا العربية." />
+<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+<title>{_html.escape(title)} — حِبْر</title>
+<style>{_INFO_CSS}</style>
+</head>
+<body>
+<header><div class="wrap bar">
+<a href="/" class="mark" aria-label="حِبْر — الرئيسية">ح</a>
+<a href="/" class="brand">حِبْر<small>مكتبتك من المانغا</small></a>
+{_INFO_NAV}
+</div></header>
+<main class="wrap">
+<h1>{_html.escape(heading)}</h1>
+{body}
+</main>
+<footer><div class="wrap">
+{_INFO_NAV}
+<p>حِبْر قارئ مانغا عربي خفيف. كل الأعمال والترجمات مملوكة لأصحابها
+وفرق ترجمتها، ولا يدّعي حِبْر ملكيتها.</p>
+</div></footer>
+</body>
+</html>"""
+    return Response(content=page, media_type="text/html; charset=utf-8",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/about", include_in_schema=False)
+def about_page():
+    return _info_page("من نحن", "من نحن", """
+<p>«حِبْر» مكتبة وقارئ مانغا بالعربية، خفيف وسريع: تتصفح الأعمال
+الأكثر شعبية وأحدث الفصول، وتضيف ما يعجبك إلى مكتبتك، وتكمل القراءة
+من حيث توقفت، على الهاتف والحاسوب.</p>
+<h2>ماذا يقدم حِبْر؟</h2>
+<ul>
+<li>تصفح وبحث بالعربية، واكتشاف حسب التصنيف والحالة والسنة.</li>
+<li>حساب قارئ: مكتبة شخصية، مفضلة، تقدم قراءة وسجلّ، وإشعارات
+عند نزول فصول جديدة.</li>
+<li>تقييمات وتعليقات القرّاء، وتصنيفات يومية وأسبوعية للأكثر قراءة.</li>
+<li>تجربة خفيفة تعمل كتطبيق ويب قابل للتثبيت على جهازك.</li>
+</ul>
+<h2>عن المحتوى</h2>
+<p>الفصول والترجمات المعروضة من عمل أصحابها وفرق الترجمة العربية،
+ولا يدّعي حِبْر ملكية أي عمل أو ترجمة. إن كنت صاحب حق وتريد إزالة
+محتوى، راجع صفحة <a href="/dmca">حقوق النشر</a>.</p>
+<p class="muted">للتواصل: <a class="mail" href="mailto:{email}">{email}</a></p>
+""".format(email=_CONTACT_EMAIL))
+
+
+@app.get("/privacy", include_in_schema=False)
 def privacy_page():
-    path = FRONTEND_DIR / "privacy.html"
-    if not path.exists():
-        raise HTTPException(status_code=404, detail="not found")
-    return FileResponse(path, media_type="text/html; charset=utf-8")
+    return _info_page("سياسة الخصوصية", "سياسة الخصوصية", """
+<p class="muted">توضح هذه الصفحة ببساطة ما الذي يخزّنه حِبْر ولماذا.
+لا نبيع بياناتك ولا نستخدمها للإعلانات.</p>
+<h2>ما الذي نخزّنه؟</h2>
+<ul>
+<li><strong>حسابك:</strong> اسم المستخدم، وكلمة المرور محفوظة مجزأة
+(hashed) فقط، وبريدك الإلكتروني إن أضفته (لتأكيد الحساب واسترجاع
+كلمة المرور وإشعارات الفصول الجديدة إن فعّلتها).</li>
+<li><strong>مكتبتك وقراءتك:</strong> الأعمال التي تضيفها، وحالتها
+ومفضلتك، وتقدم قراءتك وسجلّها، حتى تكمل من حيث توقفت على أي جهاز.</li>
+<li><strong>تفاعلك:</strong> تعليقاتك وتقييماتك بالنجوم، وهي ظاهرة
+للزوار باسم المستخدم.</li>
+<li><strong>عدادات مشاهدة مجمعة:</strong> نعدّ مرات فتح صفحة كل عمل
+في اليوم كرقم إجمالي لعمل التصنيفات، دون ربطها بحسابك أو جهازك.</li>
+<li><strong>على جهازك:</strong> إعدادات العرض وجلسة الدخول وفصول
+حفظتها للقراءة دون اتصال، في تخزين متصفحك المحلي.</li>
+</ul>
+<h2>ما الذي لا نفعله؟</h2>
+<ul>
+<li>لا إعلانات ولا متتبّعات إعلانية من طرف ثالث.</li>
+<li>لا نبيع البيانات ولا نشاركها إلا لتشغيل الخدمة (مثل إرسال
+رسائل التأكيد عبر مزوّد بريد).</li>
+</ul>
+<h2>حذف بياناتك</h2>
+<p>يمكنك حذف أعمال من مكتبتك وتعليقاتك وتقييماتك بنفسك. لحذف حسابك
+وبياناتك كاملة، راسلنا من بريد حسابك على
+<a class="mail" href="mailto:{email}">{email}</a> وسننفذ الطلب.</p>
+<h2>المحتوى وحقوقه</h2>
+<p>كل الأعمال والترجمات مملوكة لأصحابها وفرق ترجمتها، ولا يدّعي
+حِبْر ملكيتها. لطلبات الإزالة راجع
+<a href="/dmca">صفحة حقوق النشر</a>.</p>
+""".format(email=_CONTACT_EMAIL))
+
+
+@app.get("/dmca", include_in_schema=False)
+def dmca_page():
+    return _info_page("حقوق النشر وإزالة المحتوى", "حقوق النشر وإزالة المحتوى", """
+<p>يحترم «حِبْر» حقوق الملكية الفكرية. الأعمال والفصول والترجمات
+المعروضة في الموقع مملوكة لأصحابها الأصليين وفرق الترجمة العربية،
+<strong>ولا يدّعي حِبْر ملكية أيٍّ منها</strong>، ولا يقدّم نفسه
+ناشرًا أو موزّعًا معتمدًا لها.</p>
+<h2>طلب إزالة محتوى (DMCA)</h2>
+<p>إن كنت صاحب حق أو وكيلًا عنه وترى أن محتوى في حِبْر ينتهك حقك،
+أرسل طلب إزالة إلى
+<a class="mail" href="mailto:{email}">{email}</a>
+متضمنًا ما يلي:</p>
+<ul>
+<li>اسمك وبيانات التواصل معك (البريد الإلكتروني يكفي).</li>
+<li>وصف العمل المحمي بحقوق النشر الذي تدّعي انتهاكه.</li>
+<li>رابط (URL) الصفحة أو الفصول المطلوب إزالتها في حِبْر تحديدًا.</li>
+<li>إقرار بأنك تعتقد بحسن نية أن الاستخدام غير مصرّح به من صاحب
+الحق أو وكيله أو القانون.</li>
+<li>إقرار بأن المعلومات في طلبك دقيقة، وأنك صاحب الحق أو مخوّل
+بالتصرف نيابة عنه، مع توقيعك الإلكتروني (كتابة اسمك).</li>
+</ul>
+<p>نراجع الطلبات الجدية ونزيل المحتوى المخالف أو نعطّل الوصول إليه
+في أقرب وقت ممكن بعد التحقق، وقد نتواصل معك لاستكمال أي نقص.</p>
+<h2>إشعار مضاد</h2>
+<p>إن أُزيل محتوى تظن أن إزالته كانت خطأً أو بسبب تعريف خاطئ،
+راسلنا على البريد نفسه مع شرح موجز ورابط المحتوى، وسنراجع الأمر.</p>
+""".format(email=_CONTACT_EMAIL))
+
+
+@app.get("/contact", include_in_schema=False)
+def contact_page():
+    return _info_page("اتصل بنا", "اتصل بنا", """
+<p>يسعدنا سماعك: ملاحظة، مشكلة في القراءة، اقتراح عمل، أو أي استفسار.</p>
+<div class="card">
+<p>البريد الإلكتروني:<br />
+<a class="mail" href="mailto:{email}">{email}</a></p>
+</div>
+<h2>حتى نساعدك أسرع</h2>
+<ul>
+<li>اكتب اسم العمل ورقم الفصل إن كانت المشكلة في فصل معين، مع
+رابط الصفحة إن أمكن.</li>
+<li>اذكر جهازك ومتصفحك إن كانت المشكلة في العرض أو التثبيت.</li>
+<li>لطلبات إزالة المحتوى وحقوق النشر استخدم
+<a href="/dmca">صفحة حقوق النشر</a> واذكر «DMCA» في عنوان الرسالة.</li>
+<li>لمشاكل الحساب، راسلنا من بريد حسابك نفسه إن أمكن.</li>
+</ul>
+<p class="muted">نرد عادة خلال أيام قليلة. لا ترسل كلمة مرورك أبدًا؛
+لن نطلبها منك.</p>
+""".format(email=_CONTACT_EMAIL))
+
+
+def _public_base_url(request: Request) -> str:
+    configured = os.getenv("HIBR_PUBLIC_URL", "").strip().rstrip("/")
+    if configured:
+        return configured
+    return str(request.base_url).rstrip("/")
+
+
+@app.get("/sitemap.xml", include_in_schema=False)
+def sitemap(request: Request):
+    base = _public_base_url(request)
+    entries: list[tuple[str, str | None, str]] = [
+        (f"{base}/", None, "daily"),
+        (f"{base}/about", None, "monthly"),
+        (f"{base}/privacy", None, "monthly"),
+        (f"{base}/dmca", None, "monthly"),
+        (f"{base}/contact", None, "monthly"),
+    ]
+    with session_scope() as s:
+        for manga in _known_manga(s):
+            stamp = manga.last_new_chapter_at or manga.added_at
+            entries.append((
+                f"{base}/#/manga/{quote(manga.id, safe='')}",
+                stamp.date().isoformat() if stamp else None,
+                "weekly",
+            ))
+    lines = ['<?xml version="1.0" encoding="UTF-8"?>',
+             '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">']
+    for loc, lastmod, changefreq in entries:
+        lines.append("  <url>")
+        lines.append(f"    <loc>{_html.escape(loc)}</loc>")
+        if lastmod:
+            lines.append(f"    <lastmod>{lastmod}</lastmod>")
+        lines.append(f"    <changefreq>{changefreq}</changefreq>")
+        lines.append("  </url>")
+    lines.append("</urlset>")
+    return Response(content="\n".join(lines) + "\n",
+                    media_type="application/xml; charset=utf-8",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/robots.txt", include_in_schema=False)
+def robots(request: Request):
+    base = _public_base_url(request)
+    body = (
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Disallow: /api/\n"
+        f"Sitemap: {base}/sitemap.xml\n"
+    )
+    return Response(content=body, media_type="text/plain; charset=utf-8",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
 
 
 @app.get("/api/activity")
@@ -2145,6 +3053,29 @@ def web_manifest():
 def favicon():
     return Response(content=_FAVICON_SVG, media_type="image/svg+xml",
                     headers={"Cache-Control": "public, max-age=604800"})
+
+
+@app.get("/sw.js", include_in_schema=False)
+def service_worker():
+    path = FRONTEND_DIR / "sw.js"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="not found")
+    # no-cache so a new deploy's worker is picked up immediately; the
+    # worker itself versions its caches (see frontend/sw.js).
+    return FileResponse(path, media_type="application/javascript; charset=utf-8",
+                        headers={"Cache-Control": "no-cache",
+                                 "Service-Worker-Allowed": "/"})
+
+
+@app.get("/icon-192.png", include_in_schema=False)
+@app.get("/icon-512.png", include_in_schema=False)
+def pwa_icon(request: Request):
+    name = Path(request.url.path).name
+    path = FRONTEND_DIR / name
+    if name not in ("icon-192.png", "icon-512.png") or not path.exists():
+        raise HTTPException(status_code=404, detail="not found")
+    return FileResponse(path, media_type="image/png",
+                        headers={"Cache-Control": "public, max-age=86400"})
 
 
 # ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     Boolean,
     Column,
+    Date,
     DateTime,
     ForeignKey,
     Integer,
@@ -306,3 +307,37 @@ class CommentReport(Base):
     resolved_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"),
                             nullable=True)
     resolution = Column(String(20), nullable=True)  # dismissed | deleted_comment
+
+
+class MangaView(Base):
+    """Aggregate daily view counter for one manga (rankings).
+
+    One row per (manga, UTC day); incremented on manga detail views.
+    No per-user/IP tracking is stored — just the daily total, which
+    keeps the table tiny and the privacy story simple.
+    """
+
+    __tablename__ = "manga_views"
+    __table_args__ = (UniqueConstraint("manga_id", "day", name="uq_manga_view_day"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    manga_id = Column(String, ForeignKey("manga.id", ondelete="CASCADE"),
+                      nullable=False, index=True)
+    day = Column(Date, nullable=False, index=True)
+    count = Column(Integer, nullable=False, default=0, server_default="0")
+
+
+class Rating(Base):
+    """One reader's 1-5 star rating of a manga (unique per reader+manga)."""
+
+    __tablename__ = "ratings"
+    __table_args__ = (UniqueConstraint("user_id", "manga_id", name="uq_rating_user_manga"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"),
+                     nullable=False, index=True)
+    manga_id = Column(String, ForeignKey("manga.id", ondelete="CASCADE"),
+                      nullable=False, index=True)
+    score = Column(Integer, nullable=False)  # 1..5, validated in main.py
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, nullable=False)
