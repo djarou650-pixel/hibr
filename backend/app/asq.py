@@ -7,7 +7,9 @@ the site or publishers, and can be pointed elsewhere with HIBR_ASQ_BASE_URL.
 """
 from __future__ import annotations
 
+import contextvars
 import html
+import json
 import logging
 import os
 import re
@@ -15,7 +17,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlparse
 
@@ -33,12 +35,52 @@ _SLUG_RE = re.compile(r"^[^\s/?#&]{1,200}$")
 
 _STATUS_MAP = {
     "مستمرة": "ongoing",
-    "مكتملة": "completed",
-    "متوقفة": "hiatus",
-    "ملغاة": "cancelled",
+    "مستمر": "ongoing",
+    "جارية": "ongoing",
     "قيد النشر": "ongoing",
+    "قيد الإصدار": "ongoing",
+    "مكتملة": "completed",
+    "مكتمل": "completed",
     "منتهية": "completed",
+    "انتهت": "completed",
+    "متوقفة": "hiatus",
+    "متوقف": "hiatus",
+    "متوقفة مؤقتًا": "hiatus",
+    "ملغاة": "cancelled",
+    "ملغية": "cancelled",
+    "ملغي": "cancelled",
+    "ongoing": "ongoing",
+    "on-going": "ongoing",
+    "completed": "completed",
+    "complete": "completed",
+    "hiatus": "hiatus",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "dropped": "cancelled",
 }
+
+# --- resilience: persistent cache TTLs (seconds) ----------------------------
+# Two layers: the existing short in-memory cache (fast, per process) and a
+# persistent DB copy (models.SourceCache) underneath it that survives
+# restarts. Within the persistent TTL a payload is served as-is (cached);
+# past it we refetch, and if the source fails we serve the last good copy
+# flagged stale instead of erroring (stale-if-error).
+#   home sections / search : 10 min (listings change often, still cheap)
+#   manga details          : 60 min (metadata barely changes)
+#   chapter lists          : 15 min (shorter so new chapters surface fast;
+#                            the stale copy still covers outages of any length)
+TTL_HOME = 600
+TTL_SEARCH = 600
+TTL_DETAILS = 3600
+TTL_CHAPTERS = 900
+# A stale copy is also held in memory briefly so a down source is not
+# hammered on every request; recovery is noticed within this window.
+STALE_MEM_TTL = 120
+# Cap on persistent rows (search queries are unbounded); oldest pruned first.
+_PERSISTENT_MAX_ROWS = 2000
+
+STALE_MESSAGE = "المصدر غير متاح مؤقتًا — نعرض نسخة محفوظة"
+SOURCE_DOWN_MESSAGE = "المصدر غير متاح مؤقتًا، حاول مرة أخرى بعد قليل"
 
 
 class AsqError(RuntimeError):
@@ -48,30 +90,189 @@ class AsqError(RuntimeError):
 # --- lightweight in-memory cache + one pooled HTTP client -------------------
 # Chapter lists / page URLs / covers change rarely; caching them is what makes
 # opening a chapter feel instant instead of re-scraping the site every time.
-_cache: dict[str, tuple[float, object]] = {}
+# Entry: (expires_at_epoch, value, stale, cached_at_iso)
+_cache: dict[str, tuple[float, object, bool, str | None]] = {}
 _cache_lock = threading.Lock()
 _shared_client: httpx.Client | None = None
 _shared_lock = threading.Lock()
 
 
-def _cache_get(key: str, ttl: float):
+def _cache_get(key: str):
+    """Return (value, stale, cached_at) for a live in-memory entry, else None."""
     with _cache_lock:
         hit = _cache.get(key)
-        if hit and (time.time() - hit[0]) < ttl:
-            return hit[1]
+        if hit and time.time() < hit[0]:
+            return hit[1], hit[2], hit[3]
     return None
 
 
-def _cache_put(key: str, value) -> None:
+def _cache_put(key: str, value, ttl: float, *, stale: bool = False, cached_at: str | None = None) -> None:
     with _cache_lock:
         if len(_cache) > 512:
             _cache.clear()
-        _cache[key] = (time.time(), value)
+        _cache[key] = (time.time() + ttl, value, stale, cached_at)
+
+
+def clear_memory_cache() -> None:
+    """Drop only the in-memory layer (simulates a process restart)."""
+    with _cache_lock:
+        _cache.clear()
 
 
 def clear_cache() -> None:
-    with _cache_lock:
-        _cache.clear()
+    """Drop both cache layers (in-memory + persistent DB copy)."""
+    clear_memory_cache()
+    _persistent_clear()
+
+
+# --- persistent cache (DB) + stale-if-error ---------------------------------
+# All DB access here is fail-open: if the table/DB is unavailable the adapter
+# behaves exactly as before (in-memory cache + live fetch). Imports are lazy
+# so importing this module never requires a configured database.
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _persistent_get(key: str) -> tuple[object, datetime] | None:
+    try:
+        from . import models
+        from .database import session_scope
+
+        with session_scope() as s:
+            row = s.get(models.SourceCache, key)
+            if row is None:
+                return None
+            return json.loads(row.payload), row.fetched_at
+    except Exception:  # noqa: BLE001
+        logger.warning("persistent cache read failed for %s", key, exc_info=True)
+        return None
+
+
+def _persistent_put(kind: str, key: str, payload) -> None:
+    try:
+        from sqlalchemy import func, select
+
+        from . import models
+        from .database import session_scope
+
+        blob = json.dumps(payload, ensure_ascii=False)
+        with session_scope() as s:
+            row = s.get(models.SourceCache, key)
+            if row is None:
+                s.add(models.SourceCache(key=key, kind=kind, payload=blob, fetched_at=_utcnow()))
+            else:
+                row.kind = kind
+                row.payload = blob
+                row.fetched_at = _utcnow()
+            s.flush()
+            total = s.scalar(select(func.count()).select_from(models.SourceCache)) or 0
+            if total > _PERSISTENT_MAX_ROWS:
+                oldest = s.scalars(
+                    select(models.SourceCache)
+                    .order_by(models.SourceCache.fetched_at)
+                    .limit(total - _PERSISTENT_MAX_ROWS)
+                )
+                for stale_row in oldest:
+                    s.delete(stale_row)
+    except Exception:  # noqa: BLE001
+        logger.warning("persistent cache write failed for %s", key, exc_info=True)
+
+
+def _persistent_clear() -> None:
+    try:
+        from . import models
+        from .database import session_scope
+
+        with session_scope() as s:
+            s.query(models.SourceCache).delete()
+    except Exception:  # noqa: BLE001
+        logger.warning("persistent cache clear failed", exc_info=True)
+
+
+# Fetch metadata for the current request/task context, so API handlers that
+# call the plain functions (search/browse_ordered/...) can still report
+# cached/stale to the frontend without changing those functions' signatures.
+_fetch_metas: contextvars.ContextVar[list[dict]] = contextvars.ContextVar(
+    "hibr_asq_fetch_metas", default=[]
+)
+
+
+def _record_meta(meta: dict) -> None:
+    metas = list(_fetch_metas.get())
+    metas.append(dict(meta))
+    _fetch_metas.set(metas[-50:])
+
+
+def drain_fetch_metas() -> list[dict]:
+    """Return (and clear) fetch metadata recorded in this context."""
+    metas = _fetch_metas.get()
+    _fetch_metas.set([])
+    return list(metas)
+
+
+def _copy_payload(payload):
+    if isinstance(payload, list):
+        return [dict(x) if isinstance(x, dict) else x for x in payload]
+    if isinstance(payload, dict):
+        return dict(payload)
+    return payload
+
+
+def _cached_fetch(kind: str, key: str, mem_ttl: float, persist_ttl: float, fetch):
+    """Serve ``fetch()`` through memory -> persistent -> live, stale-if-error.
+
+    ``fetch`` returns the payload, or ``(payload, cacheable)`` when a result
+    must not be stored (e.g. a fallback listing). Returns ``(payload, meta)``
+    where meta = {kind, key, cached, stale, message, cached_at}.
+    Raises AsqError with a clear Arabic message when the source fails and
+    no cached copy exists at any age.
+    """
+    meta = {"kind": kind, "key": key, "cached": False, "stale": False,
+            "message": None, "cached_at": None}
+
+    hit = _cache_get(key)
+    if hit is not None:
+        value, stale, cached_at = hit
+        meta.update(cached=True, stale=stale, cached_at=cached_at,
+                    message=STALE_MESSAGE if stale else None)
+        _record_meta(meta)
+        return _copy_payload(value), meta
+
+    persisted = _persistent_get(key)
+    if persisted is not None:
+        payload, fetched_at = persisted
+        age = (_utcnow() - fetched_at).total_seconds() if fetched_at else persist_ttl + 1
+        if age < persist_ttl:
+            cached_at = fetched_at.isoformat() + "Z" if fetched_at else None
+            _cache_put(key, payload, mem_ttl, cached_at=cached_at)
+            meta.update(cached=True, cached_at=cached_at)
+            _record_meta(meta)
+            return _copy_payload(payload), meta
+
+    try:
+        result = fetch()
+    except Exception as exc:  # noqa: BLE001 - any source failure: stale-if-error
+        if persisted is not None:
+            payload, fetched_at = persisted
+            cached_at = fetched_at.isoformat() + "Z" if fetched_at else None
+            logger.warning("source fetch failed for %s, serving stale cache: %s", key, exc)
+            _cache_put(key, payload, STALE_MEM_TTL, stale=True, cached_at=cached_at)
+            meta.update(cached=True, stale=True, message=STALE_MESSAGE, cached_at=cached_at)
+            _record_meta(meta)
+            return _copy_payload(payload), meta
+        logger.warning("source fetch failed for %s with no cache: %s", key, exc)
+        raise AsqError(SOURCE_DOWN_MESSAGE) from exc
+
+    if isinstance(result, tuple):
+        payload, cacheable = result
+    else:
+        payload, cacheable = result, True
+    if cacheable:
+        _cache_put(key, payload, mem_ttl)
+        _persistent_put(kind, key, payload)
+    _record_meta(meta)
+    return _copy_payload(payload), meta
 
 
 def is_asq_id(value: str | None) -> bool:
@@ -156,6 +357,48 @@ def _meta_content(page: str, prop: str) -> str:
     return ""
 
 
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _summary_field(page: str, labels: tuple[str, ...]) -> str:
+    """Text of a Madara summary row: <h5>label</h5> ... summary-content.
+
+    Defensive: every field is optional, any label variant may match, and a
+    missing row simply yields "".
+    """
+    for label in labels:
+        m = re.search(
+            r"<h5[^>]*>\s*" + re.escape(label) + r"\s*</h5>"
+            r"[\s\S]{0,400}?summary-content[^>]*>([\s\S]*?)</div>",
+            page,
+            flags=re.I,
+        )
+        if m:
+            text = _text(m.group(1)).strip(" ،,")
+            if text:
+                return text
+    return ""
+
+
+def _class_content(page: str, class_name: str) -> str:
+    m = re.search(
+        r"""<div[^>]*class=["'][^"']*\b""" + re.escape(class_name) + r"""\b[^"']*["'][^>]*>([\s\S]*?)</div>""",
+        page,
+        flags=re.I,
+    )
+    return _text(m.group(1)).strip(" ،,") if m else ""
+
+
+def _clean_people(raw: str) -> str | None:
+    """Normalise an author/artist field; drop placeholders and source name."""
+    text = re.sub(r"\s+", " ", raw or "").strip(" ،,-")
+    if not text or text in {"-", "غير معروف", "Unknown", "unknown", "N/A"}:
+        return None
+    if text.lower() in {"3asq", "العاشق"}:
+        return None
+    return text[:200]
+
+
 # ---------------------------------------------------------------------------
 # HTML parsers (pure functions — unit tested against saved snippets)
 # ---------------------------------------------------------------------------
@@ -197,6 +440,8 @@ def parse_search(payload: dict | list, limit: int = 12) -> list[dict]:
                 "cover_url": f"/api/covers/{mid}",
                 "year": None,
                 "status": None,
+                "author": None,
+                "artist": None,
                 "tags": [],
                 "original_language": "ja",
                 "available_languages": ["ar"],
@@ -241,6 +486,8 @@ def parse_browse(page: str, limit: int = 12) -> list[dict]:
                 "cover_url": f"/api/covers/{mid}",
                 "year": None,
                 "status": None,
+                "author": None,
+                "artist": None,
                 "tags": [],
                 "original_language": "ja",
                 "available_languages": ["ar"],
@@ -253,17 +500,18 @@ def parse_browse(page: str, limit: int = 12) -> list[dict]:
 
 
 def parse_manga_page(page: str, slug: str = "") -> dict:
-    """Parse a manga detail page: title, cover, status, year, tags, Arabic alt title."""
+    """Parse a manga detail page (Madara-theme markup).
+
+    Extracts title, Arabic alt title, cover, description, tags/genres,
+    year, status and author/artist. Every field is optional: missing or
+    reshaped markup yields None/"" rather than raising.
+    """
     m = re.search(r"<title[^>]*>([\s\S]*?)</title>", page, flags=re.I)
     title = clean_title(m.group(1)) if m else (slug or "بدون عنوان")
 
-    title_ar = ""
-    m = re.search(
-        r"<h5>\s*أسماء\s*أخرى\s*</h5>\s*</div>\s*<div[^>]*summary-content[^>]*>([\s\S]*?)</div>",
-        page,
-    )
-    if m:
-        title_ar = _text(m.group(1)) or None
+    title_ar = _summary_field(
+        page, ("أسماء أخرى", "أسماء بديلة", "الاسم البديل", "Alternative", "Alternative Names", "Other Names")
+    ) or None
 
     cover = _meta_content(page, "og:image")
     if not cover:
@@ -278,49 +526,72 @@ def parse_manga_page(page: str, slug: str = "") -> dict:
                 cover = None
 
     year = None
-    m = re.search(r"<h5>\s*سنة\s*الإصدار\s*</h5>[\s\S]{0,400}?>\s*(\d{4})\s*<", page)
-    if m:
-        try:
-            year = int(m.group(1))
-        except ValueError:
-            year = None
+    year_raw = _summary_field(
+        page, ("سنة الإصدار", "تاريخ الإصدار", "سنة النشر", "Release", "Released", "Year")
+    ).translate(_ARABIC_DIGITS)
+    ym = re.search(r"\b(19|20)\d{2}\b", year_raw)
+    if ym:
+        year = int(ym.group(0))
 
     status = None
-    m = re.search(r"<h5>\s*الحالة\s*</h5>[\s\S]{0,300}?summary-content[^>]*>([\s\S]{0,80}?)</div>", page)
-    if m:
-        raw_status = _text(m.group(1))
-        status = _STATUS_MAP.get(raw_status)
-        if status is None and raw_status:
+    raw_status = _summary_field(page, ("الحالة", "حالة العمل", "Status"))
+    if raw_status:
+        status = _STATUS_MAP.get(raw_status) or _STATUS_MAP.get(raw_status.lower())
+        if status is None:
+            # e.g. "مستمرة - فصل كل أسبوع": match a known word inside.
+            for word, mapped in _STATUS_MAP.items():
+                if word in raw_status or word in raw_status.lower():
+                    status = mapped
+                    break
+        if status is None:
             status = raw_status[:20]
 
+    author = _clean_people(
+        _summary_field(page, ("المؤلف", "المؤلفون", "الكاتب", "Author", "Authors"))
+        or _class_content(page, "author-content")
+    )
+    artist = _clean_people(
+        _summary_field(page, ("الرسام", "الفنان", "رسم", "Artist", "Artists"))
+        or _class_content(page, "artist-content")
+    )
+
     tags: list[str] = []
+    seen_tags: set[str] = set()
+
+    def add_tag(name: str) -> None:
+        name = name.strip(" ،,")
+        if name and name.lower() not in {"100%", "3asq", "العاشق"} and name.lower() not in seen_tags:
+            seen_tags.add(name.lower())
+            tags.append(name)
+
     m = re.search(
         r"""<div[^>]*class=["'][^"']*genres-content[^"']*["'][^>]*>([\s\S]*?)</div>""",
         page,
         flags=re.I,
     )
     if m:
-        seen: set[str] = set()
         for a in re.finditer(r"<a\b[^>]*>([\s\S]*?)</a>", m.group(1), flags=re.I):
-            name = _text(a.group(1))
-            if name.lower() in {"100%", "3asq", "العاشق"}:
-                continue
-            if name and name.lower() not in seen:
-                seen.add(name.lower())
-                tags.append(name)
+            add_tag(_text(a.group(1)))
+    if not tags:
+        raw_genres = _summary_field(page, ("التصنيفات", "التصنيف", "الأنواع", "Genres", "Genre"))
+        for part in re.split(r"[،,/|]", raw_genres):
+            add_tag(part)
 
     description = ""
-    desc = _meta_content(page, "description")
-    if desc and not desc.startswith("اقرأ مانجا") and "مانجا العاشق" not in desc:
-        description = desc
-    if not description:
-        m = re.search(
-            r"""<div[^>]*class=["'][^"']*(?:summary-description|manga-excerpt|description-summary)[^"']*["'][^>]*>([\s\S]*?)</div>""",
-            page,
-            flags=re.I,
-        )
-        if m:
-            description = _text(m.group(1))
+    for cls in ("summary__content", "summary-description", "manga-excerpt",
+                "description-summary", "manga-summary"):
+        candidate = _class_content(page, cls)
+        if len(candidate) > len(description):
+            description = candidate
+        if len(description) >= 20:
+            break
+    if len(description) < 20:
+        for prop in ("description", "og:description"):
+            desc = _meta_content(page, prop)
+            if desc and not desc.startswith("اقرأ مانجا") and "مانجا العاشق" not in desc:
+                if len(desc) > len(description):
+                    description = desc
+                break
 
     # Never surface the source's own name in user-visible text.
     description = re.sub(r"\s*(?:مانجا\s+)?العاشق\s*", " ", description)
@@ -333,6 +604,8 @@ def parse_manga_page(page: str, slug: str = "") -> dict:
         "cover_remote": cover,
         "year": year,
         "status": status,
+        "author": author,
+        "artist": artist,
         "tags": tags[:12],
         "original_language": "ja",
         "available_languages": ["ar"],
@@ -456,13 +729,7 @@ def _get(url: str, *, referer: str | None = None, timeout: float | None = None) 
     return resp
 
 
-def search(query: str, limit: int = 20) -> list[dict]:
-    q = (query or "").strip()
-    if not q:
-        return browse(limit)
-    cached = _cache_get(f"search:{q.lower()}:{limit}", 300)
-    if cached is not None:
-        return [dict(x) for x in cached]
+def _fetch_search(q: str, limit: int) -> list[dict]:
     try:
         resp = _client().post(
             f"{BASE_URL}/wp-admin/admin-ajax.php",
@@ -481,8 +748,25 @@ def search(query: str, limit: int = 20) -> list[dict]:
     if not items and not (isinstance(payload, dict) and payload.get("success") is True):
         # Site sometimes answers with an error object instead of JSON.
         raise AsqError("تعذّر البحث حاليًا، حاول بعد قليل")
-    _cache_put(f"search:{q.lower()}:{limit}", items)
-    return [dict(x) for x in items]
+    return items
+
+
+def search_with_meta(query: str, limit: int = 20) -> tuple[list[dict], dict]:
+    q = (query or "").strip()
+    if not q:
+        return browse_with_meta(limit)
+    return _cached_fetch(
+        "search", f"search:{q.lower()}:{limit}", mem_ttl=300, persist_ttl=TTL_SEARCH,
+        fetch=lambda: _fetch_search(q, limit),
+    )
+
+
+def search(query: str, limit: int = 20) -> list[dict]:
+    return search_with_meta(query, limit)[0]
+
+
+def browse_with_meta(limit: int = 20) -> tuple[list[dict], dict]:
+    return browse_ordered_with_meta("latest", limit)
 
 
 def browse(limit: int = 20) -> list[dict]:
@@ -495,42 +779,99 @@ def browse(limit: int = 20) -> list[dict]:
 _ORDER_KEYS = {"latest", "views", "trending", "rating", "alphabet", "new-manga"}
 
 
-def browse_ordered(order: str = "latest", limit: int = 20) -> list[dict]:
-    order = order if order in _ORDER_KEYS else "latest"
-    cached = _cache_get(f"browse:{order}:{limit}", 600)
-    if cached is not None:
-        return [dict(x) for x in cached]
+def _fetch_browse(order: str, limit: int):
+    """Fetch a listing; fallback listings are returned uncacheable so a
+    transient failure never pins "latest" under e.g. the "views" key."""
     url = f"{BASE_URL}/manga/" if order == "latest" else f"{BASE_URL}/manga/?m_orderby={order}"
     try:
         page = _get(url).text
+        items = parse_browse(page, limit=limit)
+        # An empty listing is never cached so the next request retries.
+        return items, bool(items)
     except AsqError:
-        if order != "latest":
-            return browse_ordered("latest", limit)
-        page = _get(f"{BASE_URL}/").text
-    items = parse_browse(page, limit=limit)
-    if items:
-        _cache_put(f"browse:{order}:{limit}", items)
-    return [dict(x) for x in items]
+        fallbacks = [f"{BASE_URL}/manga/", f"{BASE_URL}/"] if order != "latest" else [f"{BASE_URL}/"]
+        last_error: Exception | None = None
+        for fallback_url in fallbacks:
+            try:
+                items = parse_browse(_get(fallback_url).text, limit=limit)
+            except AsqError as exc:
+                last_error = exc
+                continue
+            if items:
+                return items, False
+        if last_error is not None:
+            raise last_error
+        return [], False
+
+
+def browse_ordered_with_meta(order: str = "latest", limit: int = 20) -> tuple[list[dict], dict]:
+    order = order if order in _ORDER_KEYS else "latest"
+    return _cached_fetch(
+        "home", f"browse:{order}:{limit}", mem_ttl=600, persist_ttl=TTL_HOME,
+        fetch=lambda: _fetch_browse(order, limit),
+    )
+
+
+def browse_ordered(order: str = "latest", limit: int = 20) -> list[dict]:
+    return browse_ordered_with_meta(order, limit)[0]
+
+
+def _backfill_manga_row(info: dict) -> None:
+    """Persist enriched metadata onto an existing Manga row (fill-if-empty).
+
+    Fail-open and write-only-on-change; a manga not yet in the library is
+    created with these fields by the pipeline instead.
+    """
+    manga_id = info.get("id")
+    if not manga_id:
+        return
+    try:
+        from . import models
+        from .database import session_scope
+
+        with session_scope() as s:
+            manga = s.get(models.Manga, manga_id)
+            if manga is None:
+                return
+            fields = {
+                "title_ar": info.get("title_ar"),
+                "description": info.get("description") or None,
+                "cover_remote": info.get("cover_remote") or None,
+                "year": info.get("year"),
+                "status": info.get("status"),
+                "author": info.get("author"),
+                "artist": info.get("artist"),
+                "tags": json.dumps(info["tags"], ensure_ascii=False) if info.get("tags") else None,
+            }
+            for name, value in fields.items():
+                if value and not getattr(manga, name, None):
+                    setattr(manga, name, value)
+    except Exception:  # noqa: BLE001
+        logger.warning("metadata backfill failed for %s", manga_id, exc_info=True)
+
+
+def get_manga_with_meta(manga_id: str) -> tuple[dict, dict]:
+    slug = slug_of(manga_id)  # invalid ids error out; never served stale
+
+    def fetch() -> dict:
+        page = _get(f"{BASE_URL}/manga/{quote(slug)}/").text
+        info = parse_manga_page(page, slug)
+        info["id"] = PREFIX + slug
+        info["slug"] = slug
+        return info
+
+    info, meta = _cached_fetch(
+        "details", f"manga:{slug}", mem_ttl=900, persist_ttl=TTL_DETAILS, fetch=fetch,
+    )
+    _backfill_manga_row(info)
+    return info, meta
 
 
 def get_manga(manga_id: str) -> dict:
-    slug = slug_of(manga_id)
-    cached = _cache_get(f"manga:{slug}", 900)
-    if cached is not None:
-        return dict(cached)
-    page = _get(f"{BASE_URL}/manga/{quote(slug)}/").text
-    info = parse_manga_page(page, slug)
-    info["id"] = PREFIX + slug
-    info["slug"] = slug
-    _cache_put(f"manga:{slug}", info)
-    return dict(info)
+    return get_manga_with_meta(manga_id)[0]
 
 
-def get_chapters(manga_id: str) -> list[dict]:
-    slug = slug_of(manga_id)
-    cached = _cache_get(f"chapters:{slug}", 180)
-    if cached is not None:
-        return [dict(x) for x in cached]
+def _fetch_chapters(slug: str):
     referer = f"{BASE_URL}/manga/{quote(slug)}/"
     try:
         resp = _client().post(
@@ -543,22 +884,33 @@ def get_chapters(manga_id: str) -> list[dict]:
     if resp.status_code != 200:
         raise AsqError(f"المصدر رد بخطأ HTTP {resp.status_code}")
     items = parse_chapters(resp.text, slug)
-    if items:
-        _cache_put(f"chapters:{slug}", items)
-    return [dict(x) for x in items]
+    # Empty lists are not cached: a glitch must not hide real chapters.
+    return items, bool(items)
+
+
+def get_chapters_with_meta(manga_id: str) -> tuple[list[dict], dict]:
+    slug = slug_of(manga_id)  # invalid ids error out; never served stale
+    return _cached_fetch(
+        "chapters", f"chapters:{slug}", mem_ttl=180, persist_ttl=TTL_CHAPTERS,
+        fetch=lambda: _fetch_chapters(slug),
+    )
+
+
+def get_chapters(manga_id: str) -> list[dict]:
+    return get_chapters_with_meta(manga_id)[0]
 
 
 def get_chapter_pages(chapter_url: str) -> list[str]:
     if not chapter_url or not chapter_url.startswith(("http://", "https://")):
         raise AsqError("رابط الفصل غير صالح")
-    cached = _cache_get(f"pages:{chapter_url}", 1800)
-    if cached is not None:
-        return list(cached)
+    hit = _cache_get(f"pages:{chapter_url}")
+    if hit is not None:
+        return list(hit[0])
     page = _get(chapter_url, referer=BASE_URL + "/").text
     urls = parse_chapter_images(page)
     if not urls:
         raise AsqError("لم نعثر على صفحات هذا الفصل")
-    _cache_put(f"pages:{chapter_url}", urls)
+    _cache_put(f"pages:{chapter_url}", urls, 1800)
     return list(urls)
 
 
@@ -647,15 +999,28 @@ __all__ = [
     "AsqError",
     "BASE_URL",
     "PREFIX",
+    "STALE_MESSAGE",
+    "SOURCE_DOWN_MESSAGE",
+    "TTL_CHAPTERS",
+    "TTL_DETAILS",
+    "TTL_HOME",
+    "TTL_SEARCH",
     "browse",
     "browse_ordered",
+    "browse_ordered_with_meta",
+    "browse_with_meta",
+    "clear_cache",
+    "clear_memory_cache",
     "clean_title",
     "download_chapter_images",
     "download_file",
+    "drain_fetch_metas",
     "fetch_cover",
     "get_chapter_pages",
     "get_chapters",
+    "get_chapters_with_meta",
     "get_manga",
+    "get_manga_with_meta",
     "is_asq_chapter",
     "is_asq_id",
     "parse_browse",
@@ -664,5 +1029,6 @@ __all__ = [
     "parse_manga_page",
     "parse_search",
     "search",
+    "search_with_meta",
     "slug_of",
 ]

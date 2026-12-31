@@ -1687,6 +1687,8 @@ def _add_asq_to_library(manga_id: str, auto_translate: bool | None = None) -> di
                 cover_remote=info.get("cover_remote"),
                 year=info.get("year"),
                 status=info.get("status"),
+                author=info.get("author"),
+                artist=info.get("artist"),
                 tags=json.dumps(info.get("tags") or [], ensure_ascii=False),
                 original_language=info.get("original_language") or "ja",
                 source="asq",
@@ -1698,6 +1700,19 @@ def _add_asq_to_library(manga_id: str, auto_translate: bool | None = None) -> di
             manga.auto_translate = auto_translate
             manga.title = info.get("title") or manga.title
             manga.title_ar = info.get("title_ar") or manga.title_ar
+            # Backfill/refresh enriched metadata when the source provides it.
+            if info.get("description"):
+                manga.description = info["description"]
+            if info.get("year"):
+                manga.year = info["year"]
+            if info.get("status"):
+                manga.status = info["status"]
+            if info.get("author"):
+                manga.author = info["author"]
+            if info.get("artist"):
+                manga.artist = info["artist"]
+            if info.get("tags"):
+                manga.tags = json.dumps(info["tags"], ensure_ascii=False)
             if info.get("cover_remote"):
                 manga.cover_remote = info["cover_remote"]
 

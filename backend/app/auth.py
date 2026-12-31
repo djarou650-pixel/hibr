@@ -68,6 +68,38 @@ def create_session(session, user: models.User) -> str:
     return token
 
 
+BANNED_MESSAGE = (
+    "حسابك محظور من إدارة حِبْر، فلا يمكنك تسجيل الدخول أو التعليق. "
+    "تواصل مع الإدارة إن ظننت أن هذا خطأ."
+)
+
+
+def admin_username(environ=None) -> str:
+    """Configured admin username (HIBR_ADMIN_USERNAME), case-folded."""
+    env = os.environ if environ is None else environ
+    return (env.get("HIBR_ADMIN_USERNAME") or "").strip().casefold()
+
+
+def is_admin(session, user: models.User | None, environ=None) -> bool:
+    """Admin = HIBR_ADMIN_USERNAME match (case-insensitive) OR first account.
+
+    There is no claimed_legacy column: the first account created is the
+    one that claimed the legacy library, i.e. the lowest users.id. The
+    env var is read on every call so the owner can set/change it on the
+    host (e.g. Render: HIBR_ADMIN_USERNAME=dix17) without code changes.
+    """
+    if user is None:
+        return False
+    configured = admin_username(environ)
+    if configured and (user.username or "").casefold() == configured:
+        return True
+    if session is None:
+        return False
+    first_id = session.scalar(
+        select(models.User.id).order_by(models.User.id.asc()).limit(1))
+    return first_id is not None and user.id == first_id
+
+
 def user_for_token(session, token: str | None) -> models.User | None:
     if not token:
         return None
@@ -76,7 +108,12 @@ def user_for_token(session, token: str | None) -> models.User | None:
     )
     if row is None or row.expires_at <= models.utcnow():
         return None
-    return session.get(models.User, row.user_id)
+    user = session.get(models.User, row.user_id)
+    # A banned account's token resolves to nobody, even if a session row
+    # somehow survived the revocation done at ban time.
+    if user is None or user.is_banned:
+        return None
+    return user
 
 
 def revoke_token(session, token: str | None) -> None:
@@ -265,6 +302,11 @@ def apply_owner_reset(session, environ=None) -> bool:
             "Check HIBR_OWNER_RESET_USERNAME.", username)
         return False
     user.password_hash = hash_password(password)
+    # Emergency owner recovery also lifts a ban, so the owner can never
+    # be locked out of their own site.
+    user.is_banned = False
+    user.banned_at = None
+    user.ban_reason = None
     revoke_all_sessions(session, user.id)
     session.flush()
     logger.warning(

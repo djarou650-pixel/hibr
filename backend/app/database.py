@@ -71,6 +71,13 @@ def run_migrations() -> None:
         ("users", "notify_email", "BOOLEAN NOT NULL DEFAULT TRUE"),
         ("notifications", "user_id", "INTEGER"),
         ("notifications", "dedupe_key", "VARCHAR"),
+        # Moderation (comment_reports is a new table, made by create_all).
+        ("users", "is_banned", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("users", "banned_at", "DATETIME"),
+        ("users", "ban_reason", "TEXT"),
+        # Metadata enrichment (source_cache is a new table, made by create_all).
+        ("manga", "author", "VARCHAR"),
+        ("manga", "artist", "VARCHAR"),
     ]
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())

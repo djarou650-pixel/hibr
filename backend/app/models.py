@@ -33,6 +33,8 @@ class Manga(Base):
     cover_remote = Column(Text, nullable=True)
     year = Column(Integer, nullable=True)
     status = Column(String, nullable=True)
+    author = Column(String, nullable=True)
+    artist = Column(String, nullable=True)
     tags = Column(Text, nullable=True)  # JSON array
     original_language = Column(String, nullable=True)
     source = Column(String, nullable=False, default="asq", server_default="asq")
@@ -118,6 +120,23 @@ class TranslationCache(Base):
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
 
+class SourceCache(Base):
+    """Persistent copy of source payloads (home/search/details/chapters).
+
+    Lets the site keep serving the last good payload when the Arabic source
+    is unreachable (stale-if-error) and survive process restarts on
+    ephemeral hosts. ``payload`` is JSON; freshness is judged from
+    ``fetched_at`` plus the per-kind TTL in ``asq.py``.
+    """
+
+    __tablename__ = "source_cache"
+
+    key = Column(String, primary_key=True)  # e.g. "browse:views:18", "manga:<slug>"
+    kind = Column(String(32), nullable=False, index=True)  # home|search|details|chapters
+    payload = Column(Text, nullable=False)  # JSON
+    fetched_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+
+
 class Setting(Base):
     __tablename__ = "settings"
 
@@ -168,6 +187,11 @@ class User(Base):
     email_verified = Column(Boolean, default=False, nullable=False, server_default="0")
     avatar_file = Column(String, nullable=True)
     notify_email = Column(Boolean, default=True, nullable=False, server_default="1")
+    # Moderation: banned accounts cannot log in or comment; their sessions
+    # are revoked on ban (see auth.is_admin / admin endpoints in main.py).
+    is_banned = Column(Boolean, default=False, nullable=False, server_default="0")
+    banned_at = Column(DateTime, nullable=True)
+    ban_reason = Column(Text, nullable=True)
     created_at = Column(DateTime, default=utcnow, nullable=False)
     last_login_at = Column(DateTime, nullable=True)
 
@@ -254,3 +278,31 @@ class Comment(Base):
     chapter_id = Column(Integer, ForeignKey("chapters.id", ondelete="CASCADE"), nullable=True, index=True)
     body = Column(Text, nullable=False)
     created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+
+
+class CommentReport(Base):
+    """One reader's report of a comment, for admin moderation.
+
+    At most one report per (comment, reporter). Deleting the comment
+    cascades to its reports, so resolved-by-deletion reports disappear
+    from the pending queue together with the comment.
+    """
+
+    __tablename__ = "comment_reports"
+    __table_args__ = (
+        UniqueConstraint("comment_id", "reporter_id", name="uq_comment_reporter"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    comment_id = Column(Integer, ForeignKey("comments.id", ondelete="CASCADE"),
+                        nullable=False, index=True)
+    reporter_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"),
+                         nullable=False, index=True)
+    reason = Column(Text, nullable=True)
+    status = Column(String(20), nullable=False, default="pending",
+                    server_default="pending")  # pending | dismissed
+    created_at = Column(DateTime, default=utcnow, nullable=False, index=True)
+    resolved_at = Column(DateTime, nullable=True)
+    resolved_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"),
+                            nullable=True)
+    resolution = Column(String(20), nullable=True)  # dismissed | deleted_comment

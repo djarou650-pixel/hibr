@@ -749,6 +749,8 @@ const state = {
     loading: false,
     results: null,
     error: null,
+    stale: false,
+    message: null,
     adding: {},
     seq: 0,
   },
@@ -891,7 +893,8 @@ function buildProfileView(data) {
   view.append(el('section', { class: 'profile-head' },
     avatarWrap, fileInput,
     el('div', { class: 'profile-id' },
-      el('h1', { class: 'profile-name' }, user.username),
+      el('h1', { class: 'profile-name' }, user.username,
+        user.is_admin ? el('span', { class: 'admin-badge' }, 'مشرف') : null),
       el('p', { class: 'modal-note' },
         `عضو منذ ${fmtDate(user.created_at)}`,
         user.email ? ` · ${user.email}${user.email_verified ? ' ✓' : ''}` : ''),
@@ -953,6 +956,7 @@ function buildProfileView(data) {
     el('span', { class: 'switch-track' }),
     el('span', {}, 'إشعار بالبريد عند نزول فصل جديد لمانغا أتابعها')));
   view.append(emailBox);
+  if (user.is_admin) view.append(buildAdminReportsSection());
   return view;
 }
 
@@ -1036,6 +1040,13 @@ function setSearchSource(key) {
   }
 }
 
+/* Shown when the source is unreachable and the API served a saved copy. */
+function staleBanner(message) {
+  return el('div', { class: 'error-box warn', style: { marginBottom: '12px' } },
+    icon('alert'),
+    el('div', {}, message || 'المصدر غير متاح مؤقتًا — نعرض نسخة محفوظة'));
+}
+
 async function doSearch(q) {
   const seq = ++state.search.seq;
   const source = 'asq';
@@ -1050,6 +1061,8 @@ async function doSearch(q) {
     const d = await api('/search?q=' + encodeURIComponent(state.search.q) + '&source=' + encodeURIComponent(source));
     if (seq !== state.search.seq) return;
     state.search.results = d.results || [];
+    state.search.stale = Boolean(d.stale);
+    state.search.message = d.message || null;
   } catch (e) {
     if (seq !== state.search.seq) return;
     state.search.error = e.message;
@@ -1064,6 +1077,8 @@ function clearSearch() {
   state.search.loading = false;
   state.search.results = null;
   state.search.error = null;
+  state.search.stale = false;
+  state.search.message = null;
   state.search.resultsQuery = '';
   const input = document.getElementById('search-input');
   if (input) input.value = '';
@@ -1199,6 +1214,7 @@ function renderHomeSections() {
         el('div', { class: 'skeleton skeleton-line', style: { width: '80%' } })))));
     return wrap;
   }
+  if (home.stale) wrap.append(staleBanner(home.message));
   const featured = (home.featured || [])[0];
   if (featured) {
     wrap.append(el('section', { class: 'featured' },
@@ -1272,6 +1288,7 @@ function renderSearchSection() {
       el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: clearSearch }, icon('arrow-right'), 'العودة إلى المكتبة'))
   );
   wrap.append(head);
+  if (s.stale && !s.loading && !s.error) wrap.append(staleBanner(s.message));
 
   if (s.loading) {
     wrap.append(el('div', { class: 'manga-grid' }, Array.from({ length: 6 }, () =>
@@ -1347,6 +1364,7 @@ async function addManga(item) {
     item.in_library = true;
     const added = detail.sync_result && detail.sync_result.added;
     toast(added ? `أُضيفت «${displayTitle(detail)}» مع ${added} فصلًا إلى مكتبتك.` : `أُضيفت «${displayTitle(detail)}» إلى المكتبة.`, 'success');
+    if (detail.stale) toast(detail.message || 'المصدر غير متاح مؤقتًا — نعرض نسخة محفوظة', 'info');
     delete state.search.adding[item.id];
     state.home = null; loadHome(); loadLibrary();
   } catch (e) {
@@ -1812,6 +1830,7 @@ function buildDetailView(d) {
     el('a', { class: 'btn btn-ghost btn-sm', href: '#/' }, icon('arrow-right'), 'المكتبة'),
     el('span', { class: 'chip chip-soft' }, d.last_checked_at ? `آخر فحص: ${fmtDate(d.last_checked_at)}` : 'لم يُفحص بعد')
   ));
+  if (d.stale) view.append(staleBanner(d.message));
 
   // ---- hero ----
   const isArabicSource = d.source === 'asq';
@@ -1819,7 +1838,9 @@ function buildDetailView(d) {
   if (isArabicSource) chips.push(el('span', { class: 'chip chip-ready', title: 'فصول هذا العمل مترجمة للعربية' }, 'ترجمة عربية'));
   if (d.year) chips.push(el('span', { class: 'chip chip-lang' }, d.year));
   if (d.status) chips.push(el('span', { class: 'chip chip-lang' }, MANGA_STATUS[d.status] || d.status));
-  (d.tags || []).slice(0, 6).forEach((t) => chips.push(el('span', { class: 'chip chip-soft' }, t)));
+  if (d.author) chips.push(el('span', { class: 'chip chip-soft', title: 'المؤلف' }, `المؤلف: ${d.author}`));
+  if (d.artist && d.artist !== d.author) chips.push(el('span', { class: 'chip chip-soft', title: 'الرسام' }, `الرسام: ${d.artist}`));
+  (d.tags || []).slice(0, 8).forEach((t) => chips.push(el('span', { class: 'chip chip-soft' }, t)));
 
   const desc = d.description ? String(d.description).trim() : '';
   let descNode = null;
@@ -1979,6 +2000,100 @@ function buildDetailView(d) {
 
 
 /* --------------------------------------------------------------------------
+   Moderation (admin only; controls are hidden for everyone else and the
+   API enforces admin rights regardless of what the UI shows)
+   -------------------------------------------------------------------------- */
+
+async function toggleBanUser(author, after) {
+  const banned = Boolean(author.is_banned);
+  let reason = null;
+  if (banned) {
+    if (!window.confirm(`رفع الحظر عن ${author.username}؟ سيتمكن من الدخول والتعليق مجددًا.`)) return;
+  } else {
+    reason = window.prompt(
+      `حظر ${author.username}؟ ستُنهى جلساته فورًا ولن يستطيع الدخول أو التعليق.\nسبب الحظر (اختياري، سيظهر له عند محاولة الدخول):`, '');
+    if (reason == null) return;
+  }
+  try {
+    await api(`/admin/users/${author.id}/${banned ? 'unban' : 'ban'}`,
+      { method: 'POST', body: { reason: reason ? reason.trim() || null : null } });
+    toast(banned ? `رُفع الحظر عن ${author.username} ✓`
+      : `حُظر ${author.username} وأُنهيت جلساته ✓`, 'success');
+    if (after) after();
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+function banToggleButton(author, after) {
+  return el('button', { class: 'btn btn-ghost btn-sm comment-mod', type: 'button',
+    title: author.is_banned ? 'رفع الحظر عن هذا الكاتب' : 'حظر هذا الكاتب (مشرف)',
+    onclick: () => toggleBanUser(author, after) },
+    author.is_banned ? 'رفع الحظر' : 'حظر الكاتب');
+}
+
+function buildAdminReportsSection() {
+  const list = el('div', { class: 'reports-list' },
+    el('span', { class: 'setting-help' }, 'جارٍ تحميل البلاغات…'));
+  const count = el('span', { class: 'section-count' }, '');
+  const section = el('section', { class: 'profile-card admin-reports' },
+    el('h3', { class: 'profile-card-title' }, 'بلاغات التعليقات', count),
+    el('p', { class: 'modal-note' },
+      'أنت مشرف: راجع البلاغات المعلّقة، ثم تجاهل البلاغ أو احذف التعليق أو احظر كاتبه.'),
+    list);
+
+  const resolve = async (report, action, btn) => {
+    if (action === 'delete_comment'
+        && !window.confirm('حذف هذا التعليق نهائيًا؟')) return;
+    btn.disabled = true;
+    try {
+      await api(`/admin/reports/${report.id}/resolve`,
+        { method: 'POST', body: { action } });
+      toast(action === 'delete_comment' ? 'حُذف التعليق ✓' : 'تُجاهل البلاغ ✓', 'success');
+      load();
+    } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
+  };
+
+  const reportNode = (r) => {
+    const author = (r.comment && r.comment.author) || {};
+    const dismissBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button',
+      onclick: (e) => resolve(r, 'dismiss', e.currentTarget) }, 'تجاهل البلاغ');
+    const deleteBtn = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button',
+      onclick: (e) => resolve(r, 'delete_comment', e.currentTarget) },
+      icon('trash'), 'حذف التعليق');
+    const actions = el('div', { class: 'report-actions' }, dismissBtn, deleteBtn);
+    if (author.id && !author.is_admin) actions.append(banToggleButton(author, load));
+    return el('article', { class: 'report-item' },
+      el('div', { class: 'report-meta' },
+        el('span', {}, `بلاغ من ${r.reporter.username} · ${fmtDate(r.created_at)}`),
+        r.reason ? el('span', { class: 'report-reason' }, `السبب: ${r.reason}`) : null),
+      // Comment text is a text node via el(): markup can never execute.
+      el('p', { class: 'comment-body report-body' }, r.comment ? r.comment.body : ''),
+      el('div', { class: 'report-meta' },
+        el('span', {}, `تعليق ${author.username || 'قارئ'}`),
+        author.is_banned ? el('span', { class: 'banned-badge' }, 'محظور') : null,
+        r.comment && (r.comment.manga_title || r.comment.manga_id)
+          ? el('span', {}, `على: ${r.comment.manga_title || r.comment.manga_id}`) : null),
+      actions);
+  };
+
+  const load = async () => {
+    try {
+      const data = await api('/admin/reports');
+      const items = data.items || [];
+      count.textContent = items.length ? `${data.total} بلاغ معلّق` : '';
+      list.replaceChildren();
+      if (!items.length) {
+        list.append(el('p', { class: 'modal-note' }, 'لا توجد بلاغات معلّقة ✓'));
+      }
+      for (const r of items) list.append(reportNode(r));
+    } catch (e) {
+      list.replaceChildren(el('span', { class: 'setting-help' }, e.message));
+    }
+  };
+  load();
+  return section;
+}
+
+/* --------------------------------------------------------------------------
    Comments (per manga; plain text only, rendered as text nodes)
    -------------------------------------------------------------------------- */
 
@@ -1991,19 +2106,44 @@ function renderCommentsSection(d) {
     'عرض تعليقات أقدم');
 
   const commentNode = (c) => {
+    const isAdmin = Boolean(state.user && state.user.is_admin);
     const head = el('div', { class: 'comment-head' },
       avatarNode(c.user, 'avatar avatar-sm'),
       el('b', { class: 'comment-author' }, c.user.username),
+      c.user.is_admin ? el('span', { class: 'admin-badge' }, 'مشرف') : null,
+      c.user.is_banned ? el('span', { class: 'banned-badge' }, 'محظور') : null,
       el('span', { class: 'level-badge' }, `${c.user.level_icon || ''} ${c.user.level_title || ''}`),
       el('span', { class: 'comment-time' }, fmtDate(c.created_at)));
-    if (c.mine) {
-      head.append(el('button', { class: 'btn btn-ghost btn-sm comment-del', type: 'button',
-        title: 'حذف تعليقي', onclick: async () => {
+    const actions = el('div', { class: 'comment-actions' });
+    if (state.user && !c.mine) {
+      const reportBtn = el('button', { class: 'btn btn-ghost btn-sm comment-mod',
+        type: 'button', title: 'إبلاغ الإدارة عن هذا التعليق' }, 'إبلاغ');
+      reportBtn.addEventListener('click', async () => {
+        const reason = window.prompt('سبب الإبلاغ (اختياري):', '');
+        if (reason == null) return;
+        reportBtn.disabled = true;
+        try {
+          const d = await api('/comments/' + c.id + '/report',
+            { method: 'POST', body: { reason: reason.trim() || null } });
+          toast(d.already_reported ? 'سبق أن أبلغت عن هذا التعليق.'
+            : 'وصل بلاغك إلى الإدارة، شكرًا لك ✓', 'success');
+          reportBtn.textContent = 'تم الإبلاغ ✓';
+        } catch (e) { toast(e.message, 'error'); reportBtn.disabled = false; }
+      });
+      actions.append(reportBtn);
+    }
+    if (isAdmin && !c.mine && c.user.id && !c.user.is_admin) {
+      actions.append(banToggleButton(c.user, () => load(true)));
+    }
+    if (c.mine || isAdmin) {
+      actions.append(el('button', { class: 'btn btn-ghost btn-sm comment-del', type: 'button',
+        title: c.mine ? 'حذف تعليقي' : 'حذف التعليق (مشرف)', onclick: async () => {
           if (!window.confirm('حذف هذا التعليق؟')) return;
           try { await api('/comments/' + c.id, { method: 'DELETE' }); load(true); }
           catch (e) { toast(e.message, 'error'); }
         } }, icon('trash')));
     }
+    if (actions.childNodes.length) head.append(actions);
     // Body is a text node via el(): markup in comments can never execute.
     return el('article', { class: 'comment' }, head, el('p', { class: 'comment-body' }, c.body));
   };
@@ -2201,7 +2341,9 @@ async function syncNow(btn) {
     const res = await api('/library/' + encodeURIComponent(state.detail.id) + '/sync', { method: 'POST' });
     state.detail = res;
     const sr = res.sync_result || {};
-    if (sr.added > 0) {
+    if (res.stale) {
+      toast(res.message || 'المصدر غير متاح مؤقتًا — نعرض نسخة محفوظة', 'info');
+    } else if (sr.added > 0) {
       toast(sr.queued > 0 ? `وُجد ${sr.added} فصلًا جديدًا، وجارٍ ترجمة ${sr.queued} منها تلقائيًا.` : `وُجد ${sr.added} فصلًا جديدًا وأُضيف إلى المكتبة.`, 'success');
     } else {
       toast('لا توجد فصول جديدة حتى الآن.', 'info');

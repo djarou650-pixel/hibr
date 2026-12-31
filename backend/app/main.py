@@ -25,6 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 
 from . import asq, auth, blobstore, mailer, models, pipeline
 from .config import BASE_DIR, COVERS_DIR, DATA_DIR, DB_PATH, DEFAULT_FONT_KEY, available_fonts, ensure_dirs
@@ -68,7 +69,7 @@ app.add_middleware(
 # Optional access PIN (HIBR_ACCESS_PIN) — protects the remote server / library
 # ---------------------------------------------------------------------------
 
-_PIN_EXEMPT = {"/api/health", "/api/cron/poll", "/api/auth/register", "/api/auth/login",
+_PIN_EXEMPT = {"/api/health", "/api/ping", "/api/cron/poll", "/api/auth/register", "/api/auth/login",
                "/api/auth/verify-email", "/api/auth/resend-code",
                "/api/auth/forgot-password", "/api/auth/reset-password"}
 
@@ -147,6 +148,13 @@ def _require_user(session, request: Request | None) -> models.User:
     return user
 
 
+def _require_admin(session, request: Request | None) -> models.User:
+    user = _require_user(session, request)
+    if not auth.is_admin(session, user):
+        raise HTTPException(status_code=403, detail="هذا الإجراء للمشرف فقط")
+    return user
+
+
 def _user_entry(session, user_id: int, manga_id: str) -> models.UserManga | None:
     return session.scalar(
         select(models.UserManga).where(
@@ -180,7 +188,7 @@ def _avatar_url(user: models.User) -> str | None:
     return f"/api/users/{user.id}/avatar?v={user.avatar_file}" if user.avatar_file else None
 
 
-def _serialize_user(user: models.User) -> dict:
+def _serialize_user(session, user: models.User) -> dict:
     return {
         "id": user.id,
         "username": user.username,
@@ -188,6 +196,8 @@ def _serialize_user(user: models.User) -> dict:
         "email_verified": bool(user.email_verified),
         "avatar_url": _avatar_url(user),
         "notify_email": bool(user.notify_email),
+        "is_admin": auth.is_admin(session, user),
+        "is_banned": bool(user.is_banned),
         "created_at": _iso(user.created_at),
     }
 
@@ -274,11 +284,29 @@ def _serialize_manga_brief(manga: models.Manga) -> dict:
         "cover_url": f"/api/covers/{manga.id}" if manga.cover_file else None,
         "year": manga.year,
         "status": manga.status,
+        "author": getattr(manga, "author", None),
+        "artist": getattr(manga, "artist", None),
         "tags": _parse_tags(manga.tags),
         "auto_translate": manga.auto_translate,
         "last_error": manga.last_error,
         "last_checked_at": _iso(manga.last_checked_at),
         "added_at": _iso(manga.added_at),
+    }
+
+
+def _cache_flags() -> dict:
+    """Aggregate cached/stale info from source fetches in this request.
+
+    The frontend shows a banner when ``stale`` is true (source unreachable,
+    last saved copy served). Call after the source fetches of a handler.
+    """
+    metas = asq.drain_fetch_metas()
+    stale = any(m.get("stale") for m in metas)
+    return {
+        "cached": any(m.get("cached") for m in metas),
+        "stale": stale,
+        "message": asq.STALE_MESSAGE if stale else None,
+        "cached_at": next((m.get("cached_at") for m in metas if m.get("stale")), None),
     }
 
 
@@ -331,6 +359,10 @@ def _manga_detail(manga_id: str, request: Request | None = None) -> dict:
                 "user_status": entry.status if entry else None,
                 "favorite": bool(entry.favorite) if entry else False,
                 "chapters_read": len(read_ids),
+                # Overwritten by add/sync handlers when the source was stale.
+                "cached": False,
+                "stale": False,
+                "message": None,
             }
         )
         return data
@@ -443,6 +475,18 @@ class CommentBody(BaseModel):
     chapter_id: Optional[int] = None
 
 
+class ReportBody(BaseModel):
+    reason: Optional[str] = None
+
+
+class BanBody(BaseModel):
+    reason: Optional[str] = None
+
+
+class ResolveReportBody(BaseModel):
+    action: str = "dismiss"  # dismiss | delete_comment
+
+
 class AddLibraryBody(BaseModel):
     manga_id: str
     auto_translate: Optional[bool] = None
@@ -522,6 +566,12 @@ def health() -> dict:
     return {"ok": True, "app": "hibr", "mode": "arabic-lite", "source": "asq"}
 
 
+@app.get("/api/ping")
+def ping() -> dict:
+    """Lightweight keepalive probe: no DB or source calls, PIN-exempt."""
+    return {"ok": True, "app": "hibr"}
+
+
 
 # ---------------------------------------------------------------------------
 # Accounts
@@ -563,7 +613,7 @@ def auth_register(body: AuthBody) -> dict:
         claimed = auth.claim_legacy_library(s, user) if first_user else 0
         token = auth.create_session(s, user)
         verification = _send_code_for_user(s, user, force=True)
-        return {"token": token, "user": _serialize_user(user),
+        return {"token": token, "user": _serialize_user(s, user),
                 "claimed_legacy": claimed, "email_verification": verification}
 
 
@@ -579,8 +629,13 @@ def auth_login(body: AuthBody) -> dict:
         )
         if user is None or not auth.verify_password(body.password or "", user.password_hash):
             raise HTTPException(status_code=401, detail="اسم المستخدم/البريد أو كلمة المرور غير صحيحة")
+        if user.is_banned:
+            detail = auth.BANNED_MESSAGE
+            if user.ban_reason:
+                detail += f" السبب: {user.ban_reason}"
+            raise HTTPException(status_code=403, detail=detail)
         token = auth.create_session(s, user)
-        return {"token": token, "user": _serialize_user(user)}
+        return {"token": token, "user": _serialize_user(s, user)}
 
 
 @app.post("/api/auth/logout")
@@ -594,7 +649,7 @@ def auth_logout(request: Request) -> dict:
 def auth_me(request: Request) -> dict:
     with session_scope() as s:
         user = _current_user(s, request)
-        return {"user": _serialize_user(user) if user else None}
+        return {"user": _serialize_user(s, user) if user else None}
 
 
 @app.post("/api/auth/verify-email")
@@ -607,7 +662,7 @@ def auth_verify_email(body: VerifyEmailBody, request: Request) -> dict:
     with session_scope() as s:
         user = _require_user(s, request)
         if user.email_verified:
-            result = {"ok": True, "user": _serialize_user(user)}
+            result = {"ok": True, "user": _serialize_user(s, user)}
         elif not user.email:
             error = "أضف بريدك الإلكتروني أولًا من ملفك الشخصي"
         else:
@@ -617,7 +672,7 @@ def auth_verify_email(body: VerifyEmailBody, request: Request) -> dict:
                 error = str(exc)
             else:
                 if ok:
-                    result = {"ok": True, "user": _serialize_user(user)}
+                    result = {"ok": True, "user": _serialize_user(s, user)}
                 else:
                     error = "رمز التأكيد غير صحيح"
     if error:
@@ -709,10 +764,12 @@ def auth_reset_password(body: ResetPasswordBody) -> dict:
 @app.get("/api/search")
 def search(request: Request, q: str = Query(default="", max_length=120), source: str = Query(default="asq")) -> dict:
     """Arabic source only (the `source` parameter is kept for old clients)."""
+    asq.drain_fetch_metas()
     try:
         results = asq.search(q.strip(), limit=20) if q.strip() else asq.browse(limit=20)
     except asq.AsqError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    flags = _cache_flags()
     with session_scope() as s:
         user = _current_user(s, request)
         ids = (
@@ -723,7 +780,7 @@ def search(request: Request, q: str = Query(default="", max_length=120), source:
         item["in_library"] = item["id"] in ids
         item["source"] = "asq"
         item["cover_url"] = f"/api/covers/{item['id']}" if item.get("cover_remote") else None
-    return {"results": results, "source": "asq"}
+    return {"results": results, "source": "asq", **flags}
 
 
 @app.post("/api/library")
@@ -734,6 +791,7 @@ def add_library(body: AddLibraryBody, request: Request) -> dict:
     manga_id = _parse_library_input(body.manga_id)
     if not manga_id:
         raise HTTPException(status_code=400, detail="ابحث عن العمل بالعربية أو الصق رابطه")
+    asq.drain_fetch_metas()
     try:
         result = pipeline.add_to_library(manga_id, auto_translate=False)
     except asq.AsqError as exc:
@@ -742,6 +800,7 @@ def add_library(body: AddLibraryBody, request: Request) -> dict:
         _ensure_user_entry(s, user_id, manga_id)
     detail = _manga_detail(manga_id, request)
     detail["sync_result"] = result
+    detail.update(_cache_flags())
     return detail
 
 
@@ -867,7 +926,7 @@ def _library_payload(session, user: models.User | None) -> dict:
                 "total_chapters": len(chapters), "chapters_read": read_count,
             })
     continue_items.sort(key=lambda x: x.get("last_read_at") or "", reverse=True)
-    return {"items": items, "continue": continue_items[:12], "user": _serialize_user(user)}
+    return {"items": items, "continue": continue_items[:12], "user": _serialize_user(session, user)}
 
 
 @app.get("/api/library")
@@ -914,6 +973,7 @@ def home(request: Request) -> dict:
                 if tag not in genres:
                     genres.append(tag)
     popular, latest, source_error = [], [], None
+    asq.drain_fetch_metas()
     try:
         popular = _home_items(asq.browse_ordered("views", limit=18), library_ids)
     except asq.AsqError as exc:
@@ -935,6 +995,7 @@ def home(request: Request) -> dict:
         "favorites": favorites[:18],
         "genres": (genres + [g for g in _GENRE_CHIPS if g not in genres])[:14],
         "source_error": source_error,
+        **_cache_flags(),
     }
 
 
@@ -977,6 +1038,7 @@ def delete_library_manga(manga_id: str, request: Request) -> dict:
 
 @app.post("/api/library/{manga_id}/sync")
 def sync_library_manga(manga_id: str, request: Request) -> dict:
+    asq.drain_fetch_metas()
     try:
         result = pipeline.sync_manga(manga_id, initial=False)
     except ValueError as exc:
@@ -990,11 +1052,13 @@ def sync_library_manga(manga_id: str, request: Request) -> dict:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     detail = _manga_detail(manga_id, request)
     detail["sync_result"] = result
+    detail.update(_cache_flags())
     return detail
 
 
 @app.post("/api/library/{manga_id}/more")
 def more_library_manga(manga_id: str, body: MoreBody, request: Request) -> dict:
+    asq.drain_fetch_metas()
     try:
         result = pipeline.import_more_chapters(manga_id, body.count)
     except ValueError as exc:
@@ -1003,6 +1067,7 @@ def more_library_manga(manga_id: str, body: MoreBody, request: Request) -> dict:
         raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
     detail = _manga_detail(manga_id, request)
     detail["sync_result"] = result
+    detail.update(_cache_flags())
     return detail
 
 
@@ -1606,7 +1671,7 @@ def _user_stats(session, user_id: int) -> dict:
 
 def _profile_payload(session, user: models.User) -> dict:
     stats = _user_stats(session, user.id)
-    return {"user": _serialize_user(user), "stats": stats,
+    return {"user": _serialize_user(session, user), "stats": stats,
             "level": auth.reading_level(stats["chapters_read"])}
 
 
@@ -1645,7 +1710,7 @@ def set_my_email(body: EmailBody, request: Request) -> dict:
             s.flush()
         verification = ({"sent": False, "already_verified": True}
                         if user.email_verified else _send_code_for_user(s, user, force=True))
-        return {"user": _serialize_user(user), "email_verification": verification}
+        return {"user": _serialize_user(s, user), "email_verification": verification}
 
 
 @app.post("/api/me/avatar")
@@ -1725,8 +1790,11 @@ _COMMENT_MAX_LEN = 1000
 _COMMENT_RATE_LIMIT = 5  # per minute per account
 
 
-def _serialize_comment(session, comment: models.Comment, viewer_id: int | None) -> dict:
+def _serialize_comment(session, comment: models.Comment,
+                       viewer: models.User | None) -> dict:
     author = session.get(models.User, comment.user_id)
+    viewer_id = viewer.id if viewer else None
+    viewer_is_admin = auth.is_admin(session, viewer)
     chapters_read = session.scalar(
         select(func.count()).select_from(models.UserProgress).where(
             models.UserProgress.user_id == comment.user_id,
@@ -1740,12 +1808,17 @@ def _serialize_comment(session, comment: models.Comment, viewer_id: int | None) 
         "body": comment.body,
         "created_at": _iso(comment.created_at),
         "mine": viewer_id is not None and viewer_id == comment.user_id,
+        "can_delete": bool(viewer_id is not None
+                           and (viewer_id == comment.user_id or viewer_is_admin)),
+        "can_report": bool(viewer_id is not None and viewer_id != comment.user_id),
         "user": {
             "id": author.id if author else None,
             "username": author.username if author else "قارئ",
             "avatar_url": _avatar_url(author) if author else None,
             "level_title": level["title"],
             "level_icon": level["icon"],
+            "is_admin": auth.is_admin(session, author),
+            "is_banned": bool(author.is_banned) if author else False,
         },
     }
 
@@ -1765,7 +1838,7 @@ def list_comments(manga_id: str, request: Request,
         total = s.scalar(select(func.count()).select_from(query.subquery())) or 0
         rows = list(s.scalars(query.order_by(models.Comment.id.desc())
                               .limit(limit).offset(offset)))
-        return {"items": [_serialize_comment(s, c, viewer.id if viewer else None) for c in rows],
+        return {"items": [_serialize_comment(s, c, viewer) for c in rows],
                 "total": int(total), "limit": limit, "offset": offset}
 
 
@@ -1779,6 +1852,8 @@ def post_comment(manga_id: str, body: CommentBody, request: Request) -> dict:
                             detail=f"التعليق أطول من {_COMMENT_MAX_LEN} حرف")
     with session_scope() as s:
         user = _require_user(s, request)
+        if user.is_banned:
+            raise HTTPException(status_code=403, detail=auth.BANNED_MESSAGE)
         if s.get(models.Manga, manga_id) is None:
             raise HTTPException(status_code=404, detail="المانغا غير موجودة")
         if body.chapter_id is not None:
@@ -1796,7 +1871,7 @@ def post_comment(manga_id: str, body: CommentBody, request: Request) -> dict:
                                  chapter_id=body.chapter_id, body=text)
         s.add(comment)
         s.flush()
-        return _serialize_comment(s, comment, user.id)
+        return _serialize_comment(s, comment, user)
 
 
 @app.delete("/api/comments/{comment_id}")
@@ -1806,10 +1881,198 @@ def delete_comment(comment_id: int, request: Request) -> dict:
         comment = s.get(models.Comment, comment_id)
         if comment is None:
             raise HTTPException(status_code=404, detail="التعليق غير موجود")
-        if comment.user_id != user.id:
+        if comment.user_id != user.id and not auth.is_admin(s, user):
             raise HTTPException(status_code=403, detail="يمكنك حذف تعليقاتك فقط")
-        s.delete(comment)
+        s.delete(comment)  # reports on it cascade away with it
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Comment reports + admin moderation (ban/unban, report queue)
+# Admin = HIBR_ADMIN_USERNAME (case-insensitive) or the first account.
+# ---------------------------------------------------------------------------
+
+_REPORT_REASON_MAX_LEN = 500
+
+
+@app.post("/api/comments/{comment_id}/report")
+def report_comment(comment_id: int, request: Request,
+                   body: Optional[ReportBody] = None) -> dict:
+    reason = ((body.reason if body else None) or "").strip() or None
+    if reason and len(reason) > _REPORT_REASON_MAX_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"سبب الإبلاغ أطول من {_REPORT_REASON_MAX_LEN} حرف")
+    with session_scope() as s:
+        user = _require_user(s, request)
+        if user.is_banned:
+            raise HTTPException(status_code=403, detail=auth.BANNED_MESSAGE)
+        comment = s.get(models.Comment, comment_id)
+        if comment is None:
+            raise HTTPException(status_code=404, detail="التعليق غير موجود")
+        if comment.user_id == user.id:
+            raise HTTPException(status_code=400,
+                                detail="لا يمكنك الإبلاغ عن تعليقك أنت")
+        existing = s.scalar(select(models.CommentReport).where(
+            models.CommentReport.comment_id == comment_id,
+            models.CommentReport.reporter_id == user.id))
+        if existing is not None:
+            return {"ok": True, "already_reported": True,
+                    "report_id": existing.id, "status": existing.status}
+        report = models.CommentReport(comment_id=comment_id,
+                                      reporter_id=user.id, reason=reason)
+        s.add(report)
+        try:
+            s.flush()
+        except IntegrityError:  # concurrent duplicate report
+            s.rollback()
+            existing = s.scalar(select(models.CommentReport).where(
+                models.CommentReport.comment_id == comment_id,
+                models.CommentReport.reporter_id == user.id))
+            return {"ok": True, "already_reported": True,
+                    "report_id": existing.id if existing else None,
+                    "status": existing.status if existing else "pending"}
+        return {"ok": True, "already_reported": False,
+                "report_id": report.id, "status": report.status}
+
+
+def _serialize_report(session, report: models.CommentReport) -> dict:
+    comment = session.get(models.Comment, report.comment_id)
+    author = session.get(models.User, comment.user_id) if comment else None
+    reporter = session.get(models.User, report.reporter_id)
+    manga = session.get(models.Manga, comment.manga_id) if comment else None
+    return {
+        "id": report.id,
+        "reason": report.reason,
+        "status": report.status,
+        "created_at": _iso(report.created_at),
+        "reporter": {
+            "id": reporter.id if reporter else None,
+            "username": reporter.username if reporter else "قارئ",
+            "avatar_url": _avatar_url(reporter) if reporter else None,
+        },
+        "comment": {
+            "id": comment.id if comment else None,
+            "body": comment.body if comment else "",
+            "manga_id": comment.manga_id if comment else None,
+            "manga_title": manga.title if manga else None,
+            "chapter_id": comment.chapter_id if comment else None,
+            "created_at": _iso(comment.created_at) if comment else None,
+            "author": {
+                "id": author.id if author else None,
+                "username": author.username if author else "قارئ",
+                "avatar_url": _avatar_url(author) if author else None,
+                "is_admin": auth.is_admin(session, author),
+                "is_banned": bool(author.is_banned) if author else False,
+            },
+        },
+    }
+
+
+@app.get("/api/admin/reports")
+def admin_reports(request: Request,
+                  status: str = Query(default="pending")) -> dict:
+    if status not in ("pending", "dismissed", "all"):
+        raise HTTPException(status_code=400, detail="حالة بلاغات غير معروفة")
+    with session_scope() as s:
+        _require_admin(s, request)
+        query = select(models.CommentReport)
+        if status != "all":
+            query = query.where(models.CommentReport.status == status)
+        total = s.scalar(
+            select(func.count()).select_from(query.subquery())) or 0
+        rows = list(s.scalars(query.order_by(models.CommentReport.id.desc())
+                              .limit(100)))
+        return {"items": [_serialize_report(s, r) for r in rows],
+                "total": int(total), "status": status}
+
+
+@app.post("/api/admin/reports/{report_id}/resolve")
+def admin_resolve_report(report_id: int, request: Request,
+                         body: Optional[ResolveReportBody] = None) -> dict:
+    action = ((body.action if body else None) or "dismiss").strip().lower()
+    action = action.replace("-", "_")
+    if action == "delete":
+        action = "delete_comment"
+    if action not in ("dismiss", "delete_comment"):
+        raise HTTPException(
+            status_code=400,
+            detail="إجراء غير معروف: dismiss أو delete_comment")
+    with session_scope() as s:
+        admin = _require_admin(s, request)
+        report = s.get(models.CommentReport, report_id)
+        if report is None:
+            raise HTTPException(status_code=404, detail="البلاغ غير موجود")
+        if report.status != "pending":
+            raise HTTPException(status_code=409,
+                                detail="هذا البلاغ عولج من قبل")
+        comment_id = report.comment_id
+        if action == "dismiss":
+            report.status = "dismissed"
+            report.resolution = "dismissed"
+            report.resolved_at = models.utcnow()
+            report.resolved_by_id = admin.id
+            s.flush()
+            return {"ok": True, "action": action, "report_id": report_id,
+                    "comment_id": comment_id, "comment_deleted": False}
+        comment = s.get(models.Comment, comment_id)
+        if comment is not None:
+            s.delete(comment)  # cascades to all reports on this comment
+        return {"ok": True, "action": action, "report_id": report_id,
+                "comment_id": comment_id, "comment_deleted": True}
+
+
+def _ban_payload(user: models.User) -> dict:
+    return {"id": user.id, "username": user.username,
+            "is_banned": bool(user.is_banned),
+            "banned_at": _iso(user.banned_at),
+            "ban_reason": user.ban_reason}
+
+
+@app.post("/api/admin/users/{user_id}/ban")
+def admin_ban_user(user_id: int, request: Request,
+                   body: Optional[BanBody] = None) -> dict:
+    reason = ((body.reason if body else None) or "").strip() or None
+    if reason and len(reason) > _REPORT_REASON_MAX_LEN:
+        raise HTTPException(
+            status_code=400,
+            detail=f"سبب الحظر أطول من {_REPORT_REASON_MAX_LEN} حرف")
+    with session_scope() as s:
+        admin = _require_admin(s, request)
+        target = s.get(models.User, user_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="المستخدم غير موجود")
+        if target.id == admin.id:
+            raise HTTPException(status_code=400,
+                                detail="لا يمكنك حظر نفسك")
+        if auth.is_admin(s, target):
+            raise HTTPException(status_code=403,
+                                detail="لا يمكن حظر مشرف آخر")
+        already = bool(target.is_banned)
+        target.is_banned = True
+        target.banned_at = models.utcnow()
+        target.ban_reason = reason
+        auth.revoke_all_sessions(s, target.id)  # existing sessions die now
+        s.flush()
+        return {"ok": True, "already_banned": already,
+                "user": _ban_payload(target)}
+
+
+@app.post("/api/admin/users/{user_id}/unban")
+def admin_unban_user(user_id: int, request: Request,
+                     body: Optional[BanBody] = None) -> dict:
+    with session_scope() as s:
+        _require_admin(s, request)
+        target = s.get(models.User, user_id)
+        if target is None:
+            raise HTTPException(status_code=404, detail="المستخدم غير موجود")
+        was_banned = bool(target.is_banned)
+        target.is_banned = False
+        target.banned_at = None
+        target.ban_reason = None
+        s.flush()
+        return {"ok": True, "was_banned": was_banned,
+                "user": _ban_payload(target)}
 
 
 @app.api_route("/api/cron/poll", methods=["GET", "POST"])
@@ -1854,6 +2117,34 @@ def activity() -> dict:
             )
             items.append(item)
     return {"items": items}
+
+
+# ---------------------------------------------------------------------------
+# Brand assets (explicit routes: correct content types on every platform)
+# ---------------------------------------------------------------------------
+
+_FAVICON_SVG = (
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'>"
+    "<rect width='64' height='64' rx='14' fill='#c4452d'/>"
+    "<text x='32' y='46' font-size='40' font-family='serif' font-weight='700' "
+    "text-anchor='middle' fill='#fff7ec'>\u062d</text></svg>"
+)
+
+
+@app.get("/manifest.webmanifest", include_in_schema=False)
+def web_manifest():
+    path = FRONTEND_DIR / "manifest.webmanifest"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="not found")
+    return FileResponse(path, media_type="application/manifest+json",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+@app.get("/favicon.ico", include_in_schema=False)
+def favicon():
+    return Response(content=_FAVICON_SVG, media_type="image/svg+xml",
+                    headers={"Cache-Control": "public, max-age=604800"})
 
 
 # ---------------------------------------------------------------------------
