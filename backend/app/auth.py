@@ -116,3 +116,128 @@ def claim_legacy_library(session, user: models.User) -> int:
         )
     session.flush()
     return claimed
+
+
+# ---------------------------------------------------------------------------
+# Email validation + verification codes
+# ---------------------------------------------------------------------------
+
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+CODE_TTL_MINUTES = 15
+CODE_MAX_ATTEMPTS = 5
+CODE_RESEND_COOLDOWN_SECONDS = 60
+
+
+def validate_email(email: str) -> str:
+    value = (email or "").strip().lower()
+    if len(value) > 254 or not _EMAIL_RE.match(value):
+        raise ValueError("أدخل بريدًا إلكترونيًا صحيحًا (مثال: name@gmail.com)")
+    return value
+
+
+def _code_hash(user_id: int, email: str, code: str) -> str:
+    return hashlib.sha256(f"{user_id}:{email}:{code}".encode()).hexdigest()
+
+
+def issue_email_code(session, user: models.User, *, force: bool = False) -> tuple[str | None, int]:
+    """Create a fresh 6-digit code for the user's email.
+
+    Returns (code, cooldown_seconds_left). Code is None when the resend
+    cooldown is still running (unless force, used right after registration).
+    Only the hash is stored.
+    """
+    now = models.utcnow()
+    latest = session.scalar(
+        select(models.EmailCode)
+        .where(models.EmailCode.user_id == user.id, models.EmailCode.consumed_at.is_(None))
+        .order_by(models.EmailCode.id.desc())
+    )
+    if latest is not None and not force:
+        elapsed = (now - latest.last_sent_at).total_seconds()
+        if elapsed < CODE_RESEND_COOLDOWN_SECONDS:
+            return None, int(CODE_RESEND_COOLDOWN_SECONDS - elapsed) + 1
+    if latest is not None:
+        latest.consumed_at = now  # supersede any previous code
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    session.add(
+        models.EmailCode(
+            user_id=user.id,
+            email=user.email,
+            code_hash=_code_hash(user.id, user.email, code),
+            expires_at=now + timedelta(minutes=CODE_TTL_MINUTES),
+            last_sent_at=now,
+        )
+    )
+    session.flush()
+    return code, 0
+
+
+def verify_email_code(session, user: models.User, code: str) -> bool:
+    """Check a code; marks the email verified on success. Raises ValueError
+    with an Arabic message for expired/exhausted codes."""
+    now = models.utcnow()
+    row = session.scalar(
+        select(models.EmailCode)
+        .where(models.EmailCode.user_id == user.id, models.EmailCode.consumed_at.is_(None))
+        .order_by(models.EmailCode.id.desc())
+    )
+    if row is None or row.email != user.email:
+        raise ValueError("لا يوجد رمز تأكيد نشط، اطلب رمزًا جديدًا")
+    if row.expires_at <= now:
+        row.consumed_at = now
+        raise ValueError("انتهت صلاحية الرمز، اطلب رمزًا جديدًا")
+    if row.attempts >= CODE_MAX_ATTEMPTS:
+        row.consumed_at = now
+        raise ValueError("تجاوزت عدد المحاولات، اطلب رمزًا جديدًا")
+    row.attempts += 1
+    candidate = _code_hash(user.id, user.email, (code or "").strip())
+    if not hmac.compare_digest(candidate, row.code_hash):
+        session.flush()
+        return False
+    row.consumed_at = now
+    user.email_verified = True
+    session.flush()
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Reading levels (based on chapters read)
+# ---------------------------------------------------------------------------
+
+READING_LEVELS = [
+    (0, "مبتدئ", "🌱"),
+    (10, "قارئ ناشئ", "📖"),
+    (50, "شغوف", "🔥"),
+    (150, "قارئ محترف", "⚔️"),
+    (400, "عاشق المانغا", "💎"),
+    (800, "أسطورة القراءة", "🏆"),
+    (1500, "إمبراطور القراءة", "👑"),
+]
+
+
+def reading_level(chapters_read: int) -> dict:
+    count = max(0, int(chapters_read or 0))
+    idx = 0
+    for i, (threshold, _title, _icon) in enumerate(READING_LEVELS):
+        if count >= threshold:
+            idx = i
+    threshold, title, icon = READING_LEVELS[idx]
+    nxt = READING_LEVELS[idx + 1] if idx + 1 < len(READING_LEVELS) else None
+    if nxt:
+        span = nxt[0] - threshold
+        progress = round(100 * (count - threshold) / span) if span else 100
+        remaining = nxt[0] - count
+    else:
+        progress, remaining = 100, 0
+    return {
+        "level": idx + 1,
+        "title": title,
+        "icon": icon,
+        "chapters_read": count,
+        "current_threshold": threshold,
+        "next_title": nxt[1] if nxt else None,
+        "next_icon": nxt[2] if nxt else None,
+        "next_threshold": nxt[0] if nxt else None,
+        "remaining": remaining,
+        "progress_pct": max(0, min(100, progress)),
+    }

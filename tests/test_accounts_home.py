@@ -63,7 +63,7 @@ class AccountsHomeTests(unittest.TestCase):
         self.client.__exit__(None, None, None)
 
     def register(self, username, password="password123"):
-        return self.client.post("/api/auth/register", json={"username": username, "password": password})
+        return self.client.post("/api/auth/register", json={"username": username, "password": password, "email": f"{username}@example.com"})
 
     def test_register_login_me_logout_and_validation(self):
         self.assertEqual(self.register("ab").status_code, 400)

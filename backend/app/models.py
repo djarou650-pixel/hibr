@@ -151,6 +151,9 @@ class Notification(Base):
     body = Column(Text, nullable=False, default="")
     manga_id = Column(String, nullable=True)
     chapter_id = Column(Integer, nullable=True)
+    # Per-account notifications; NULL = legacy/global event (pre-accounts).
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    dedupe_key = Column(String, nullable=True, index=True)
     created_at = Column(DateTime, default=utcnow, nullable=False)
     read = Column(Boolean, default=False, nullable=False)
 
@@ -161,6 +164,10 @@ class User(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     username = Column(String(40), nullable=False, unique=True, index=True)
     password_hash = Column(Text, nullable=False)  # pbkdf2 record, never plaintext
+    email = Column(String(254), nullable=True, unique=True, index=True)
+    email_verified = Column(Boolean, default=False, nullable=False, server_default="0")
+    avatar_file = Column(String, nullable=True)
+    notify_email = Column(Boolean, default=True, nullable=False, server_default="1")
     created_at = Column(DateTime, default=utcnow, nullable=False)
     last_login_at = Column(DateTime, nullable=True)
 
@@ -217,3 +224,33 @@ class Blob(Base):
     data = Column(LargeBinary, nullable=False)
     size = Column(Integer, nullable=False, default=0)
     updated_at = Column(DateTime, default=utcnow, nullable=False)
+
+
+class EmailCode(Base):
+    """Hashed 6-digit email verification code (never stored in plaintext)."""
+
+    __tablename__ = "email_codes"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    email = Column(String(254), nullable=False)
+    code_hash = Column(String(64), nullable=False)
+    purpose = Column(String(20), nullable=False, default="verify_email")
+    attempts = Column(Integer, default=0, nullable=False)
+    expires_at = Column(DateTime, nullable=False)
+    last_sent_at = Column(DateTime, default=utcnow, nullable=False)
+    consumed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+
+
+class Comment(Base):
+    """Reader comment on a manga (optionally on one chapter)."""
+
+    __tablename__ = "comments"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    manga_id = Column(String, ForeignKey("manga.id", ondelete="CASCADE"), nullable=False, index=True)
+    chapter_id = Column(Integer, ForeignKey("chapters.id", ondelete="CASCADE"), nullable=True, index=True)
+    body = Column(Text, nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False, index=True)

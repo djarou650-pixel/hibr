@@ -18,16 +18,16 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
-from . import asq, auth, blobstore, models, pipeline
-from .config import BASE_DIR, COVERS_DIR, DB_PATH, DEFAULT_FONT_KEY, available_fonts, ensure_dirs
+from . import asq, auth, blobstore, mailer, models, pipeline
+from .config import BASE_DIR, COVERS_DIR, DATA_DIR, DB_PATH, DEFAULT_FONT_KEY, available_fonts, ensure_dirs
 from .database import IS_SQLITE, Base, engine, run_migrations, session_scope
 
 logging.basicConfig(
@@ -66,7 +66,8 @@ app.add_middleware(
 # Optional access PIN (HIBR_ACCESS_PIN) — protects the remote server / library
 # ---------------------------------------------------------------------------
 
-_PIN_EXEMPT = {"/api/health", "/api/cron/poll", "/api/auth/register", "/api/auth/login"}
+_PIN_EXEMPT = {"/api/health", "/api/cron/poll", "/api/auth/register", "/api/auth/login",
+               "/api/auth/verify-email", "/api/auth/resend-code"}
 
 
 @app.middleware("http")
@@ -172,8 +173,20 @@ def _progress_map(session, user_id: int | None, chapter_ids: list[int]) -> dict[
     return {r.chapter_id: r for r in rows}
 
 
+def _avatar_url(user: models.User) -> str | None:
+    return f"/api/users/{user.id}/avatar?v={user.avatar_file}" if user.avatar_file else None
+
+
 def _serialize_user(user: models.User) -> dict:
-    return {"id": user.id, "username": user.username, "created_at": _iso(user.created_at)}
+    return {
+        "id": user.id,
+        "username": user.username,
+        "email": user.email,
+        "email_verified": bool(user.email_verified),
+        "avatar_url": _avatar_url(user),
+        "notify_email": bool(user.notify_email),
+        "created_at": _iso(user.created_at),
+    }
 
 
 def _parse_tags(raw: str | None) -> list[str]:
@@ -395,8 +408,26 @@ def _chapter_detail(chapter_id: int, request: Request | None = None) -> dict:
 # ---------------------------------------------------------------------------
 
 class AuthBody(BaseModel):
-    username: str
-    password: str
+    username: str = ""
+    password: str = ""
+    email: Optional[str] = None
+
+
+class VerifyEmailBody(BaseModel):
+    code: str
+
+
+class EmailBody(BaseModel):
+    email: str
+
+
+class ProfileBody(BaseModel):
+    notify_email: Optional[bool] = None
+
+
+class CommentBody(BaseModel):
+    body: str
+    chapter_id: Optional[int] = None
 
 
 class AddLibraryBody(BaseModel):
@@ -483,32 +514,58 @@ def health() -> dict:
 # Accounts
 # ---------------------------------------------------------------------------
 
+def _send_code_for_user(session, user: models.User, *, force: bool = False) -> dict:
+    """Issue + email a verification code; report delivery state honestly."""
+    code, cooldown = auth.issue_email_code(session, user, force=force)
+    if code is None:
+        return {"sent": False, "configured": mailer.smtp_configured(),
+                "cooldown_seconds": cooldown, "email": user.email}
+    sent, error = mailer.send_verification_code(user.email, user.username, code)
+    result = {"sent": sent, "configured": mailer.smtp_configured(), "email": user.email}
+    if error:
+        result["error"] = error
+    if mailer.dev_echo():
+        result["dev_code"] = code  # local development only (HIBR_EMAIL_DEV_ECHO=1)
+    return result
+
+
 @app.post("/api/auth/register")
 def auth_register(body: AuthBody) -> dict:
     try:
         username = auth.validate_username(body.username)
         password = auth.validate_password(body.password)
+        email = auth.validate_email(body.email or "")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     with session_scope() as s:
-        exists = s.scalar(select(models.User).where(models.User.username == username))
-        if exists is not None:
+        if s.scalar(select(models.User).where(models.User.username == username)) is not None:
             raise HTTPException(status_code=409, detail="اسم المستخدم مستخدم بالفعل، جرّب اسمًا آخر")
+        if s.scalar(select(models.User).where(models.User.email == email)) is not None:
+            raise HTTPException(status_code=409, detail="هذا البريد مسجل بالفعل، سجّل الدخول به")
         first_user = s.scalar(select(models.User.id)) is None
-        user = models.User(username=username, password_hash=auth.hash_password(password))
+        user = models.User(username=username, email=email,
+                           password_hash=auth.hash_password(password))
         s.add(user)
         s.flush()
         claimed = auth.claim_legacy_library(s, user) if first_user else 0
         token = auth.create_session(s, user)
-        return {"token": token, "user": _serialize_user(user), "claimed_legacy": claimed}
+        verification = _send_code_for_user(s, user, force=True)
+        return {"token": token, "user": _serialize_user(user),
+                "claimed_legacy": claimed, "email_verification": verification}
 
 
 @app.post("/api/auth/login")
 def auth_login(body: AuthBody) -> dict:
+    identifier = (body.username or body.email or "").strip()
     with session_scope() as s:
-        user = s.scalar(select(models.User).where(models.User.username == (body.username or "").strip()))
+        user = s.scalar(
+            select(models.User).where(
+                or_(models.User.username == identifier,
+                    models.User.email == identifier.lower())
+            )
+        )
         if user is None or not auth.verify_password(body.password or "", user.password_hash):
-            raise HTTPException(status_code=401, detail="اسم المستخدم أو كلمة المرور غير صحيحة")
+            raise HTTPException(status_code=401, detail="اسم المستخدم/البريد أو كلمة المرور غير صحيحة")
         token = auth.create_session(s, user)
         return {"token": token, "user": _serialize_user(user)}
 
@@ -525,6 +582,50 @@ def auth_me(request: Request) -> dict:
     with session_scope() as s:
         user = _current_user(s, request)
         return {"user": _serialize_user(user) if user else None}
+
+
+@app.post("/api/auth/verify-email")
+def auth_verify_email(body: VerifyEmailBody, request: Request) -> dict:
+    # Errors are raised after the session commits so failed attempts and
+    # expired/exhausted codes are persisted (attempt limit cannot be reset
+    # by rolling back).
+    error: str | None = None
+    result: dict | None = None
+    with session_scope() as s:
+        user = _require_user(s, request)
+        if user.email_verified:
+            result = {"ok": True, "user": _serialize_user(user)}
+        elif not user.email:
+            error = "أضف بريدك الإلكتروني أولًا من ملفك الشخصي"
+        else:
+            try:
+                ok = auth.verify_email_code(s, user, body.code)
+            except ValueError as exc:
+                error = str(exc)
+            else:
+                if ok:
+                    result = {"ok": True, "user": _serialize_user(user)}
+                else:
+                    error = "رمز التأكيد غير صحيح"
+    if error:
+        raise HTTPException(status_code=400, detail=error)
+    return result
+
+
+@app.post("/api/auth/resend-code")
+def auth_resend_code(request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        if not user.email:
+            raise HTTPException(status_code=400, detail="أضف بريدك الإلكتروني أولًا من ملفك الشخصي")
+        if user.email_verified:
+            return {"ok": True, "already_verified": True}
+        result = _send_code_for_user(s, user)
+        if result.get("cooldown_seconds"):
+            raise HTTPException(
+                status_code=429,
+                detail=f"انتظر {result['cooldown_seconds']} ثانية قبل طلب رمز جديد")
+        return {"ok": True, "email_verification": result}
 
 
 @app.get("/api/search")
@@ -554,7 +655,7 @@ def add_library(body: AddLibraryBody, request: Request) -> dict:
         user_id = user.id
     manga_id = _parse_library_input(body.manga_id)
     if not manga_id:
-        raise HTTPException(status_code=400, detail="ابحث عن العمل في المصدر العربي أو الصق رابطه")
+        raise HTTPException(status_code=400, detail="ابحث عن العمل بالعربية أو الصق رابطه")
     try:
         result = pipeline.add_to_library(manga_id, auto_translate=False)
     except asq.AsqError as exc:
@@ -1108,8 +1209,9 @@ def get_settings() -> dict:
         "blob_persistence": blobstore.enabled(),
         "cron_configured": bool(os.getenv("HIBR_CRON_TOKEN", "").strip()),
         "pin_required": bool(os.getenv("HIBR_ACCESS_PIN", "").strip()),
+        "email_configured": mailer.smtp_configured(),
         "sources": [
-            {"key": "asq", "label": "العاشق 3asq (ترجمات عربية)"},
+            {"key": "asq", "label": "ترجمات عربية"},
         ],
     }
 
@@ -1354,14 +1456,282 @@ def set_autostart(body: AutostartBody) -> dict:
 
 
 @app.get("/api/notifications")
-def get_notifications(after_id: int = 0, limit: int = 20) -> dict:
-    return pipeline.list_notifications(after_id=after_id, limit=limit)
+def get_notifications(request: Request, after_id: int = 0, limit: int = 20) -> dict:
+    with session_scope() as s:
+        user = _current_user(s, request)
+        user_id = user.id if user else None
+    return pipeline.list_notifications(after_id=after_id, limit=limit, user_id=user_id)
 
 
 @app.post("/api/notifications/read")
-def read_notifications(body: NotifyReadBody) -> dict:
-    changed = pipeline.mark_notifications_read(ids=body.ids, mark_all=body.all)
-    return {"ok": True, "changed": changed, **pipeline.list_notifications(limit=20)}
+def read_notifications(body: NotifyReadBody, request: Request) -> dict:
+    with session_scope() as s:
+        user = _current_user(s, request)
+        user_id = user.id if user else None
+    changed = pipeline.mark_notifications_read(ids=body.ids, mark_all=body.all, user_id=user_id)
+    return {"ok": True, "changed": changed,
+            **pipeline.list_notifications(limit=20, user_id=user_id)}
+
+
+# ---------------------------------------------------------------------------
+# Profile, avatar, reading level
+# ---------------------------------------------------------------------------
+
+_AVATARS_DIR = DATA_DIR / "avatars"
+_AVATAR_MAX_BYTES = 2 * 1024 * 1024
+_AVATAR_TYPES = {  # magic bytes -> (extension, mime)
+    b"\x89PNG\r\n\x1a\n": (".png", "image/png"),
+    b"\xff\xd8\xff": (".jpg", "image/jpeg"),
+}
+
+
+def _detect_avatar(data: bytes) -> tuple[str, str] | None:
+    for magic, kind in _AVATAR_TYPES.items():
+        if data.startswith(magic):
+            return kind
+    if len(data) > 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return (".webp", "image/webp")
+    return None
+
+
+def _user_stats(session, user_id: int) -> dict:
+    entries = list(session.scalars(
+        select(models.UserManga).where(models.UserManga.user_id == user_id)))
+    progress = list(session.scalars(
+        select(models.UserProgress).where(models.UserProgress.user_id == user_id)))
+    chapters_read = sum(1 for pr in progress if pr.read)
+    pages_read = 0
+    if progress:
+        counts = {
+            c.id: int(c.pages_count or 0)
+            for c in session.scalars(select(models.Chapter).where(
+                models.Chapter.id.in_([pr.chapter_id for pr in progress])))
+        }
+        for pr in progress:
+            reached = int(pr.last_page or 0) + 1 if pr.last_read_at else 0
+            if pr.read:
+                reached = max(reached, counts.get(pr.chapter_id, 0))
+            pages_read += reached
+    comments = session.scalar(
+        select(func.count()).select_from(models.Comment)
+        .where(models.Comment.user_id == user_id)) or 0
+    return {
+        "library_count": len(entries),
+        "favorites_count": sum(1 for e in entries if e.favorite),
+        "completed_count": sum(1 for e in entries if e.status == "completed"),
+        "reading_count": sum(1 for e in entries if e.status == "reading"),
+        "chapters_read": chapters_read,
+        "pages_read": pages_read,
+        "comments_count": int(comments),
+    }
+
+
+def _profile_payload(session, user: models.User) -> dict:
+    stats = _user_stats(session, user.id)
+    return {"user": _serialize_user(user), "stats": stats,
+            "level": auth.reading_level(stats["chapters_read"])}
+
+
+@app.get("/api/me/profile")
+def my_profile(request: Request) -> dict:
+    with session_scope() as s:
+        return _profile_payload(s, _require_user(s, request))
+
+
+@app.patch("/api/me/profile")
+def patch_my_profile(body: ProfileBody, request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        if body.notify_email is not None:
+            user.notify_email = bool(body.notify_email)
+        s.flush()
+        return _profile_payload(s, user)
+
+
+@app.post("/api/me/email")
+def set_my_email(body: EmailBody, request: Request) -> dict:
+    """Add/change email (existing accounts without one) and send a code."""
+    try:
+        email = auth.validate_email(body.email)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with session_scope() as s:
+        user = _require_user(s, request)
+        other = s.scalar(select(models.User).where(
+            models.User.email == email, models.User.id != user.id))
+        if other is not None:
+            raise HTTPException(status_code=409, detail="هذا البريد مسجل لحساب آخر")
+        if user.email != email:
+            user.email = email
+            user.email_verified = False
+            s.flush()
+        verification = ({"sent": False, "already_verified": True}
+                        if user.email_verified else _send_code_for_user(s, user, force=True))
+        return {"user": _serialize_user(user), "email_verification": verification}
+
+
+@app.post("/api/me/avatar")
+async def upload_avatar(request: Request, file: UploadFile = File(...)) -> dict:
+    data = await file.read(_AVATAR_MAX_BYTES + 1)
+    if not data:
+        raise HTTPException(status_code=400, detail="الملف فارغ")
+    if len(data) > _AVATAR_MAX_BYTES:
+        raise HTTPException(status_code=400, detail="الصورة أكبر من 2 ميغابايت")
+    kind = _detect_avatar(data)
+    if kind is None:
+        raise HTTPException(status_code=400, detail="اختر صورة PNG أو JPG أو WebP")
+    ext, _mime = kind
+    with session_scope() as s:
+        user = _require_user(s, request)
+        old_file = user.avatar_file
+        import secrets as _secrets
+        filename = f"{user.id}-{_secrets.token_hex(4)}{ext}"
+        _AVATARS_DIR.mkdir(parents=True, exist_ok=True)
+        path = _AVATARS_DIR / filename
+        path.write_bytes(data)
+        user.avatar_file = filename
+        s.flush()
+        payload = _profile_payload(s, user)
+    blobstore.sync_file(path)
+    if old_file and old_file != filename:
+        old_path = _AVATARS_DIR / old_file
+        try:
+            old_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        blobstore.delete_path(old_path)
+    return payload
+
+
+@app.delete("/api/me/avatar")
+def delete_avatar(request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        old_file = user.avatar_file
+        user.avatar_file = None
+        s.flush()
+        payload = _profile_payload(s, user)
+    if old_file:
+        old_path = _AVATARS_DIR / old_file
+        try:
+            old_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        blobstore.delete_path(old_path)
+    return payload
+
+
+@app.get("/api/users/{user_id}/avatar")
+def get_avatar(user_id: int):
+    with session_scope() as s:
+        user = s.get(models.User, user_id)
+        filename = user.avatar_file if user else None
+    if not filename:
+        raise HTTPException(status_code=404, detail="لا توجد صورة شخصية")
+    path = _AVATARS_DIR / Path(filename).name
+    if not path.exists():
+        blobstore.restore_file(path)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="لا توجد صورة شخصية")
+    mime = {".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}.get(
+        path.suffix.lower(), "application/octet-stream")
+    return FileResponse(path, media_type=mime,
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+# ---------------------------------------------------------------------------
+# Comments
+# ---------------------------------------------------------------------------
+
+_COMMENT_MAX_LEN = 1000
+_COMMENT_RATE_LIMIT = 5  # per minute per account
+
+
+def _serialize_comment(session, comment: models.Comment, viewer_id: int | None) -> dict:
+    author = session.get(models.User, comment.user_id)
+    chapters_read = session.scalar(
+        select(func.count()).select_from(models.UserProgress).where(
+            models.UserProgress.user_id == comment.user_id,
+            models.UserProgress.read == True)) or 0  # noqa: E712
+    level = auth.reading_level(int(chapters_read))
+    return {
+        "id": comment.id,
+        "manga_id": comment.manga_id,
+        "chapter_id": comment.chapter_id,
+        # Plain text only; the frontend renders it as a text node (no HTML).
+        "body": comment.body,
+        "created_at": _iso(comment.created_at),
+        "mine": viewer_id is not None and viewer_id == comment.user_id,
+        "user": {
+            "id": author.id if author else None,
+            "username": author.username if author else "قارئ",
+            "avatar_url": _avatar_url(author) if author else None,
+            "level_title": level["title"],
+            "level_icon": level["icon"],
+        },
+    }
+
+
+@app.get("/api/manga/{manga_id}/comments")
+def list_comments(manga_id: str, request: Request,
+                  chapter_id: int | None = None,
+                  limit: int = Query(default=30, ge=1, le=100),
+                  offset: int = Query(default=0, ge=0)) -> dict:
+    with session_scope() as s:
+        if s.get(models.Manga, manga_id) is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة")
+        viewer = _current_user(s, request)
+        query = select(models.Comment).where(models.Comment.manga_id == manga_id)
+        if chapter_id is not None:
+            query = query.where(models.Comment.chapter_id == chapter_id)
+        total = s.scalar(select(func.count()).select_from(query.subquery())) or 0
+        rows = list(s.scalars(query.order_by(models.Comment.id.desc())
+                              .limit(limit).offset(offset)))
+        return {"items": [_serialize_comment(s, c, viewer.id if viewer else None) for c in rows],
+                "total": int(total), "limit": limit, "offset": offset}
+
+
+@app.post("/api/manga/{manga_id}/comments")
+def post_comment(manga_id: str, body: CommentBody, request: Request) -> dict:
+    text = (body.body or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="اكتب تعليقًا أولًا")
+    if len(text) > _COMMENT_MAX_LEN:
+        raise HTTPException(status_code=400,
+                            detail=f"التعليق أطول من {_COMMENT_MAX_LEN} حرف")
+    with session_scope() as s:
+        user = _require_user(s, request)
+        if s.get(models.Manga, manga_id) is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة")
+        if body.chapter_id is not None:
+            ch = s.get(models.Chapter, body.chapter_id)
+            if ch is None or ch.manga_id != manga_id:
+                raise HTTPException(status_code=400, detail="الفصل لا ينتمي لهذه المانغا")
+        from datetime import timedelta as _td
+        recent = s.scalar(
+            select(func.count()).select_from(models.Comment).where(
+                models.Comment.user_id == user.id,
+                models.Comment.created_at > models.utcnow() - _td(minutes=1))) or 0
+        if recent >= _COMMENT_RATE_LIMIT:
+            raise HTTPException(status_code=429, detail="تعليقات كثيرة بسرعة، انتظر دقيقة")
+        comment = models.Comment(user_id=user.id, manga_id=manga_id,
+                                 chapter_id=body.chapter_id, body=text)
+        s.add(comment)
+        s.flush()
+        return _serialize_comment(s, comment, user.id)
+
+
+@app.delete("/api/comments/{comment_id}")
+def delete_comment(comment_id: int, request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        comment = s.get(models.Comment, comment_id)
+        if comment is None:
+            raise HTTPException(status_code=404, detail="التعليق غير موجود")
+        if comment.user_id != user.id:
+            raise HTTPException(status_code=403, detail="يمكنك حذف تعليقاتك فقط")
+        s.delete(comment)
+    return {"ok": True}
 
 
 @app.api_route("/api/cron/poll", methods=["GET", "POST"])

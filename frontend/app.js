@@ -125,8 +125,12 @@ async function api(path, { method = 'GET', body } = {}, retried = false) {
   const token = getToken();
   if (token) init.headers.Authorization = 'Bearer ' + token;
   if (body !== undefined) {
-    init.headers['Content-Type'] = 'application/json';
-    init.body = JSON.stringify(body);
+    if (body instanceof FormData) {
+      init.body = body; // browser sets multipart boundary
+    } else {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
   }
   let resp;
   try {
@@ -392,6 +396,9 @@ function attachReaderOffline(reader, offline) {
    -------------------------------------------------------------------------- */
 
 const notifState = { unread: 0, polling: false, lastId: 0 };
+function notifCursorKey() {
+  return 'hibr.notif.last.' + (state.user ? state.user.username : 'guest');
+}
 
 function updateNotifBadge() {
   const badge = document.getElementById('notif-badge');
@@ -406,7 +413,7 @@ async function pollNotifications() {
   try {
     let last = 0;
     try {
-      last = Number(localStorage.getItem('hibr.notif.last') || 0) || 0;
+      last = Number(localStorage.getItem(notifCursorKey()) || 0) || 0;
     } catch {
       last = 0;
     }
@@ -426,7 +433,7 @@ async function pollNotifications() {
       notifyUser(it.title || 'حِبْر', it.body || '', { tag: `hibr-${it.kind}-${it.id}` });
     }
     if (newest > last) {
-      try { localStorage.setItem('hibr.notif.last', String(newest)); } catch { /* */ }
+      try { localStorage.setItem(notifCursorKey(), String(newest)); } catch { /* */ }
     }
     notifState.lastId = newest;
     notifState.unread = Number(d.unread) || 0;
@@ -480,12 +487,26 @@ function modalHeader(title, subtitle) {
 
 const USER_STATUS = { reading: 'أقرأها الآن', completed: 'أنهيتها', plan_to_read: 'أخطط لقراءتها' };
 
+function avatarNode(user, cls = 'avatar') {
+  if (user && user.avatar_url) {
+    return el('img', { class: cls, src: user.avatar_url, alt: '', loading: 'lazy' });
+  }
+  const name = (user && user.username) || 'ح';
+  let hash = 0;
+  for (const ch of name) hash = (hash * 31 + ch.codePointAt(0)) % 360;
+  return el('span', { class: cls + ' avatar-letter',
+    style: { background: `hsl(${hash} 45% 38%)` } }, firstLetter(name));
+}
+
 function updateAccountNav() {
   const btn = document.getElementById('nav-account');
   if (!btn) return;
-  const label = btn.querySelector('span');
+  const label = btn.querySelector('span:not(.avatar)');
   if (label) label.textContent = state.user ? state.user.username : 'تسجيل الدخول';
-  btn.title = state.user ? `حساب ${state.user.username}` : 'إنشاء حساب أو تسجيل الدخول';
+  btn.querySelectorAll('.avatar, svg.icon').forEach((n) => n.remove());
+  if (state.user) btn.prepend(avatarNode(state.user, 'avatar avatar-nav'));
+  else btn.prepend(icon('book'));
+  btn.title = state.user ? `الملف الشخصي — ${state.user.username}` : 'إنشاء حساب أو تسجيل الدخول';
 }
 
 async function loadMe() {
@@ -512,10 +533,65 @@ function openAuthModal(mode = 'login') {
   const modal = el('div', { class: 'modal auth-modal', role: 'dialog', 'aria-modal': 'true' },
     modalHeader('حساب حِبْر', 'مكتبتك وتقدم قراءتك محفوظان في حسابك'),
     el('div', { class: 'modal-body' }, body));
+
+  const finishLogin = (d, isLogin) => {
+    setToken(d.token);
+    state.user = d.user;
+    updateAccountNav();
+    state.library.items = null;
+    state.home = null;
+    toast(isLogin ? `أهلًا بعودتك، ${d.user.username}` : `أهلًا بك في حِبْر، ${d.user.username}`, 'success');
+    if (state.route.name === 'library') render();
+    pollNotifications();
+  };
+
+  const drawVerify = (verification) => {
+    const code = el('input', { class: 'auth-input code-input', type: 'text', inputmode: 'numeric',
+      autocomplete: 'one-time-code', maxlength: '6', placeholder: 'رمز التأكيد (6 أرقام)',
+      'aria-label': 'رمز التأكيد' });
+    const error = el('div', { class: 'error-box hidden' }, icon('alert'), el('div', {}));
+    const submit = el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button' }, 'تأكيد البريد');
+    const resend = el('button', { class: 'btn btn-ghost auth-submit', type: 'button' }, 'إعادة إرسال الرمز');
+    const later = el('button', { class: 'btn btn-ghost auth-submit', type: 'button' }, 'سأؤكد لاحقًا');
+    const showError = (msg) => { error.classList.remove('hidden'); error.lastChild.textContent = msg; };
+    submit.addEventListener('click', async () => {
+      submit.disabled = true;
+      try {
+        const d = await api('/auth/verify-email', { method: 'POST', body: { code: code.value.trim() } });
+        state.user = d.user;
+        updateAccountNav();
+        closeModal();
+        toast('تم تأكيد بريدك الإلكتروني ✓', 'success');
+      } catch (e) { showError(e.message); submit.disabled = false; }
+    });
+    resend.addEventListener('click', async () => {
+      resend.disabled = true;
+      try {
+        await api('/auth/resend-code', { method: 'POST' });
+        toast('أُرسل رمز جديد إلى بريدك.', 'success');
+      } catch (e) { showError(e.message); }
+      resend.disabled = false;
+    });
+    later.addEventListener('click', closeModal);
+    const note = verification && verification.sent
+      ? `أرسلنا رمز تأكيد إلى ${state.user.email}. أدخله هنا لتفعيل إشعارات البريد.`
+      : 'حسابك جاهز للاستخدام. تأكيد البريد غير متاح حاليًا على الخادم، ويمكنك إكماله لاحقًا من ملفك الشخصي.';
+    body.replaceChildren(
+      el('div', { class: 'auth-profile' }, avatarNode(state.user, 'avatar avatar-lg'),
+        el('div', {}, el('b', {}, state.user.username),
+          el('div', { class: 'modal-note' }, note))),
+      error, code, submit, resend, later);
+    code.focus();
+  };
+
   const draw = () => {
     const isLogin = current === 'login';
-    const username = el('input', { class: 'auth-input', type: 'text', autocomplete: 'username',
-      placeholder: 'اسم المستخدم', 'aria-label': 'اسم المستخدم' });
+    const username = el('input', { class: 'auth-input', type: 'text',
+      autocomplete: isLogin ? 'username' : 'username',
+      placeholder: isLogin ? 'اسم المستخدم أو البريد الإلكتروني' : 'اسم المستخدم',
+      'aria-label': isLogin ? 'اسم المستخدم أو البريد' : 'اسم المستخدم' });
+    const email = el('input', { class: 'auth-input', type: 'email', autocomplete: 'email',
+      placeholder: 'البريد الإلكتروني (Gmail مثلًا)', 'aria-label': 'البريد الإلكتروني', dir: 'ltr' });
     const password = el('input', { class: 'auth-input', type: 'password',
       autocomplete: isLogin ? 'current-password' : 'new-password',
       placeholder: 'كلمة المرور (8 أحرف على الأقل)', 'aria-label': 'كلمة المرور' });
@@ -526,18 +602,13 @@ function openAuthModal(mode = 'login') {
       submit.disabled = true;
       error.classList.add('hidden');
       try {
-        const d = await api(isLogin ? '/auth/login' : '/auth/register', {
-          method: 'POST',
-          body: { username: username.value.trim(), password: password.value },
-        });
-        setToken(d.token);
-        state.user = d.user;
-        updateAccountNav();
-        closeModal();
-        toast(isLogin ? `أهلًا بعودتك، ${d.user.username}` : `أهلًا بك في حِبْر، ${d.user.username}`, 'success');
-        state.library.items = null;
-        state.home = null;
-        if (state.route.name === 'library') render();
+        const payload = { username: username.value.trim(), password: password.value };
+        if (!isLogin) payload.email = email.value.trim();
+        const d = await api(isLogin ? '/auth/login' : '/auth/register',
+          { method: 'POST', body: payload });
+        finishLogin(d, isLogin);
+        if (!isLogin && !d.user.email_verified) drawVerify(d.email_verification);
+        else closeModal();
       } catch (e) {
         error.classList.remove('hidden');
         error.lastChild.textContent = e.message;
@@ -552,11 +623,17 @@ function openAuthModal(mode = 'login') {
           onclick: () => { current = 'login'; draw(); } }, 'تسجيل الدخول'),
         el('button', { type: 'button', class: 'auth-tab' + (!isLogin ? ' active' : ''),
           onclick: () => { current = 'register'; draw(); } }, 'حساب جديد')),
-      error, username, password, submit,
-      el('p', { class: 'modal-note' }, 'أول حساب يُنشأ على هذا الخادم يرث المكتبة وتقدم القراءة الحاليين.'));
+      error, username, isLogin ? null : email, password, submit,
+      el('p', { class: 'modal-note' }, isLogin
+        ? 'يمكنك الدخول باسم المستخدم أو ببريدك الإلكتروني.'
+        : 'سنرسل رمز تأكيد إلى بريدك. أول حساب يُنشأ على هذا الخادم يرث المكتبة وتقدم القراءة الحاليين.'));
     username.focus();
   };
+
   if (state.user) {
+    const profileBtn = el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button' },
+      'الملف الشخصي ومستوى القراءة');
+    profileBtn.addEventListener('click', () => { closeModal(); location.hash = '#/profile'; });
     const logout = el('button', { class: 'btn btn-danger-ghost btn-lg auth-submit', type: 'button' }, 'تسجيل الخروج');
     logout.addEventListener('click', async () => {
       try { await api('/auth/logout', { method: 'POST' }); } catch { /* */ }
@@ -564,17 +641,22 @@ function openAuthModal(mode = 'login') {
       state.user = null;
       state.library.items = null;
       state.home = null;
+      notifState.unread = 0;
+      updateNotifBadge();
       updateAccountNav();
       closeModal();
       toast('تم تسجيل الخروج.', 'success');
-      if (state.route.name === 'library') render();
+      if (state.route.name === 'profile') location.hash = '#/';
+      else if (state.route.name === 'library') render();
     });
     body.replaceChildren(
-      el('div', { class: 'auth-profile' },
-        el('div', { class: 'auth-avatar' }, firstLetter(state.user.username)),
+      el('div', { class: 'auth-profile' }, avatarNode(state.user, 'avatar avatar-lg'),
         el('div', {}, el('b', {}, state.user.username),
-          el('div', { class: 'modal-note' }, 'مكتبتك وسجل قراءتك في الأسفل بالصفحة الرئيسية'))),
-      logout);
+          el('div', { class: 'modal-note' },
+            state.user.email
+              ? state.user.email + (state.user.email_verified ? ' ✓ مؤكد' : ' — غير مؤكد بعد')
+              : 'لم تضف بريدًا إلكترونيًا بعد'))),
+      profileBtn, logout);
   } else {
     draw();
   }
@@ -623,6 +705,7 @@ function parseRoute() {
   const raw = (location.hash || '').replace(/^#/, '') || '/';
   const path = raw.split('?')[0];
   const parts = path.split('/').filter(Boolean);
+  if (parts[0] === 'profile') return { name: 'profile' };
   if (parts[0] === 'manga' && parts[1]) return { name: 'manga', id: decodeURIComponent(parts[1]) };
   if (parts[0] === 'read' && parts[1]) return { name: 'read', chapterId: Number(parts[1]) };
   return { name: 'library' };
@@ -650,9 +733,165 @@ function render() {
   app.replaceChildren();
   updateNav();
   const { name } = state.route;
-  if (name === 'manga') renderDetailView();
+  if (name === 'profile') renderProfileView();
+  else if (name === 'manga') renderDetailView();
   else if (name === 'read') renderReaderView();
   else renderLibraryView();
+}
+
+
+/* --------------------------------------------------------------------------
+   Profile: avatar, email, reading level, stats
+   -------------------------------------------------------------------------- */
+
+async function renderProfileView() {
+  document.title = 'الملف الشخصي — حِبْر';
+  const app = document.getElementById('app');
+  if (!state.user) {
+    app.replaceChildren(el('div', { class: 'view' },
+      el('div', { class: 'empty' }, el('div', { class: 'empty-art' }, 'ح'),
+        el('h3', {}, 'سجّل الدخول لترى ملفك الشخصي'),
+        el('button', { class: 'btn btn-primary', type: 'button',
+          onclick: () => openAuthModal('login') }, 'تسجيل الدخول / إنشاء حساب'))));
+    return;
+  }
+  app.replaceChildren(el('div', { class: 'view' },
+    el('div', { class: 'loading-block' }, el('div', { class: 'spinner' }), 'جارٍ تحميل ملفك…')));
+  let data;
+  try {
+    data = await api('/me/profile');
+  } catch (e) {
+    app.replaceChildren(el('div', { class: 'view' },
+      el('div', { class: 'error-box' }, icon('alert'), el('div', {}, e.message))));
+    return;
+  }
+  if (state.route.name !== 'profile') return;
+  state.user = data.user;
+  updateAccountNav();
+  app.replaceChildren(buildProfileView(data));
+}
+
+function buildProfileView(data) {
+  const user = data.user;
+  const stats = data.stats || {};
+  const level = data.level || {};
+  const view = el('div', { class: 'view profile-view' });
+
+  // ---- header card ----
+  const fileInput = el('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp',
+    class: 'hidden', 'aria-label': 'اختيار صورة شخصية' });
+  fileInput.addEventListener('change', async () => {
+    const file = fileInput.files && fileInput.files[0];
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) { toast('الصورة أكبر من 2 ميغابايت.', 'error'); return; }
+    const form = new FormData();
+    form.append('file', file);
+    try {
+      const fresh = await api('/me/avatar', { method: 'POST', body: form });
+      state.user = fresh.user;
+      updateAccountNav();
+      toast('حُدّثت صورتك الشخصية ✓', 'success');
+      renderProfileView();
+    } catch (e) { toast(e.message, 'error'); }
+  });
+  const avatarWrap = el('button', { class: 'profile-avatar-btn', type: 'button',
+    title: 'تغيير الصورة الشخصية', onclick: () => fileInput.click() },
+    avatarNode(user, 'avatar avatar-xl'),
+    el('span', { class: 'profile-avatar-edit' }, icon('edit')));
+  const removeAvatar = user.avatar_url
+    ? el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async () => {
+        try { await api('/me/avatar', { method: 'DELETE' }); renderProfileView(); }
+        catch (e) { toast(e.message, 'error'); }
+      } }, 'حذف الصورة')
+    : null;
+
+  const levelCard = el('section', { class: 'level-card' },
+    el('div', { class: 'level-head' },
+      el('span', { class: 'level-icon' }, level.icon || '🌱'),
+      el('div', {},
+        el('div', { class: 'level-eyebrow' }, `مستوى القراءة ${level.level || 1}`),
+        el('h2', { class: 'level-title' }, level.title || 'مبتدئ')),
+      el('span', { class: 'level-count' }, `${level.chapters_read || 0} فصلًا مقروءًا`)),
+    progressBar(level.progress_pct || 0),
+    el('p', { class: 'level-next' }, level.next_title
+      ? `باقي ${level.remaining} فصلًا لتصل إلى ${level.next_icon || ''} ${level.next_title}`
+      : 'وصلت إلى أعلى مستوى. أنت إمبراطور القراءة فعلًا 👑'));
+
+  const statItems = [
+    ['في المكتبة', stats.library_count], ['فصول مقروءة', stats.chapters_read],
+    ['صفحات مقروءة', stats.pages_read], ['أنهيتها', stats.completed_count],
+    ['المفضلة', stats.favorites_count], ['تعليقاتي', stats.comments_count],
+  ];
+  const statsGrid = el('section', { class: 'profile-stats' },
+    statItems.map(([label, value]) =>
+      el('div', { class: 'profile-stat' }, el('b', {}, String(value || 0)), el('span', {}, label))));
+
+  view.append(el('section', { class: 'profile-head' },
+    avatarWrap, fileInput,
+    el('div', { class: 'profile-id' },
+      el('h1', { class: 'profile-name' }, user.username),
+      el('p', { class: 'modal-note' },
+        `عضو منذ ${fmtDate(user.created_at)}`,
+        user.email ? ` · ${user.email}${user.email_verified ? ' ✓' : ''}` : ''),
+      el('div', { class: 'profile-actions' },
+        el('button', { class: 'btn btn-ghost btn-sm', type: 'button',
+          onclick: () => fileInput.click() }, icon('edit'), 'تغيير الصورة'),
+        removeAvatar,
+        el('a', { class: 'btn btn-ghost btn-sm', href: '#/' }, icon('book'), 'مكتبتي')))));
+  view.append(levelCard, statsGrid);
+
+  // ---- email + notifications settings ----
+  const emailBox = el('section', { class: 'profile-card' },
+    el('h3', { class: 'profile-card-title' }, 'البريد الإلكتروني والإشعارات'));
+  if (user.email && user.email_verified) {
+    emailBox.append(el('p', { class: 'modal-note' }, `بريدك ${user.email} مؤكد ✓`));
+  } else {
+    const emailInput = el('input', { class: 'auth-input', type: 'email', dir: 'ltr',
+      placeholder: 'name@gmail.com', value: user.email || '', 'aria-label': 'البريد الإلكتروني' });
+    const codeInput = el('input', { class: 'auth-input code-input', type: 'text', inputmode: 'numeric',
+      maxlength: '6', placeholder: 'رمز التأكيد', 'aria-label': 'رمز التأكيد' });
+    const sendBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button' },
+      user.email ? 'إعادة إرسال الرمز' : 'إضافة البريد وإرسال الرمز');
+    sendBtn.addEventListener('click', async () => {
+      sendBtn.disabled = true;
+      try {
+        const d = await api('/me/email', { method: 'POST', body: { email: emailInput.value.trim() } });
+        state.user = d.user;
+        toast(d.email_verification && d.email_verification.sent
+          ? 'أُرسل رمز التأكيد إلى بريدك.'
+          : 'حُفظ بريدك. إرسال الرمز غير متاح حاليًا على الخادم.', 'success');
+        renderProfileView();
+      } catch (e) { toast(e.message, 'error'); sendBtn.disabled = false; }
+    });
+    const verifyBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, 'تأكيد الرمز');
+    verifyBtn.addEventListener('click', async () => {
+      try {
+        const d = await api('/auth/verify-email', { method: 'POST', body: { code: codeInput.value.trim() } });
+        state.user = d.user;
+        toast('تم تأكيد بريدك ✓', 'success');
+        renderProfileView();
+      } catch (e) { toast(e.message, 'error'); }
+    });
+    emailBox.append(
+      el('p', { class: 'modal-note' }, user.email
+        ? 'بريدك غير مؤكد بعد. أكّده لتفعيل إشعارات الفصول الجديدة على بريدك.'
+        : 'أضف بريدك (Gmail مثلًا) لتأكيد حسابك واستقبال إشعارات الفصول الجديدة.'),
+      el('div', { class: 'profile-inline' }, emailInput, sendBtn),
+      user.email ? el('div', { class: 'profile-inline' }, codeInput, verifyBtn) : null);
+  }
+  const notifyToggle = el('input', { type: 'checkbox', checked: Boolean(user.notify_email) });
+  notifyToggle.addEventListener('change', async () => {
+    try {
+      const d = await api('/me/profile', { method: 'PATCH', body: { notify_email: notifyToggle.checked } });
+      state.user = d.user;
+      toast(notifyToggle.checked ? 'ستصلك إشعارات الفصول الجديدة على بريدك.' : 'أُوقفت إشعارات البريد.', 'success');
+    } catch (e) { notifyToggle.checked = !notifyToggle.checked; toast(e.message, 'error'); }
+  });
+  emailBox.append(el('label', { class: 'switch profile-switch' }, notifyToggle,
+    el('span', { class: 'switch-track' }),
+    el('span', {}, 'إشعار بالبريد عند نزول فصل جديد لمانغا أتابعها')));
+  view.append(emailBox);
+  return view;
 }
 
 /* --------------------------------------------------------------------------
@@ -710,7 +949,7 @@ function renderHero() {
     el('div', { class: 'searchbox' }, icon('search', 'search-ico'), input, searchBtn),
     el('div', { class: 'quick-row' }, el('span', {}, 'جرّب:'), quick),
     isAsq
-      ? el('p', { class: 'source-note' }, 'العاشق (3asq) موقع تجميع ترجمات عربية غير رسمي. المحتوى مملوك لأصحابه، وتُستخدم الروابط هنا للاستخدام الشخصي فقط.')
+      ? el('p', { class: 'source-note' }, 'كل الأعمال والترجمات مملوكة لأصحابها وفرق ترجمتها، وتُعرض هنا للقراءة الشخصية فقط.')
       : null,
     el('div', { class: 'hero-seal', 'aria-hidden': 'true' }, 'حِبْر')
   );
@@ -922,7 +1161,7 @@ function renderHomeSections() {
       el('button', { class: 'btn btn-primary', type: 'button', onclick: () => openAuthModal('register') },
         'إنشاء حساب')));
   }
-  const popular = renderHomeSection('الأكثر شعبية', home.popular, { rank: true, note: 'حسب مشاهدات المصدر' });
+  const popular = renderHomeSection('الأكثر شعبية', home.popular, { rank: true, note: 'الأكثر قراءة' });
   if (popular) wrap.append(popular);
   const latest = renderHomeSection('أحدث التحديثات', home.latest, { note: 'فصول جديدة' });
   if (latest) wrap.append(latest);
@@ -937,7 +1176,7 @@ function renderHomeSections() {
   if (favs) wrap.append(favs);
   if (home.source_error && !(home.popular || []).length) {
     wrap.append(el('div', { class: 'error-box warn' }, icon('alert'),
-      el('div', {}, 'تعذّر جلب أقسام المصدر حاليًا، مكتبتك بالأسفل تعمل كالمعتاد.')));
+      el('div', {}, 'تعذّر جلب الأقسام حاليًا، مكتبتك بالأسفل تعمل كالمعتاد.')));
   }
   return wrap;
 }
@@ -960,10 +1199,10 @@ function renderSearchSection() {
   const wrap = el('section', {});
   const asqSearch = s.resultsSource === 'asq';
   const heading = s.loading
-    ? (asqSearch && !s.resultsQuery ? 'جارٍ جلب أحدث إصدارات العاشق…' : 'جارٍ البحث…')
+    ? (asqSearch && !s.resultsQuery ? 'جارٍ جلب أحدث الإصدارات…' : 'جارٍ البحث…')
     : (s.resultsQuery
-      ? `نتائج البحث${asqSearch ? ' في العاشق' : ''} عن «${s.resultsQuery}»`
-      : (asqSearch ? 'أحدث المانغا المترجمة في العاشق' : 'نتائج البحث'));
+      ? `نتائج البحث عن «${s.resultsQuery}»`
+      : (asqSearch ? 'أحدث المانغا المترجمة للعربية' : 'نتائج البحث'));
   const head = el('div', { class: 'section-head' },
     el('h2', { class: 'section-title' }, heading,
       !s.loading && s.results ? el('span', { class: 'section-count' }, `${s.results.length} نتيجة`) : null),
@@ -1140,7 +1379,7 @@ function renderLibraryGrid(items) {
     });
     const cover = el('div', { class: 'cover-wrap' }, coverNode(item));
     if (item.new_count > 0) cover.append(el('span', { class: 'badge' }, `+${item.new_count} جديد`));
-    if (item.source === 'asq') cover.append(el('span', { class: 'badge badge-ar', title: 'فصول مترجمة للعربية من مصدر العاشق' }, 'ترجمة عربية'));
+    if (item.source === 'asq') cover.append(el('span', { class: 'badge badge-ar', title: 'فصول مترجمة للعربية' }, 'ترجمة عربية'));
     if (item.translating) {
       cover.append(el('div', { class: 'cover-progress' },
         el('span', {}, item.translating.status === 'queued' ? `الفصل ${item.translating.number} في الانتظار` : `جارٍ ترجمة الفصل ${item.translating.number}… ${item.translating.progress || 0}%`),
@@ -1187,7 +1426,7 @@ function renderLibrarySection() {
   const head = el('div', { class: 'section-head' },
     el('h2', { class: 'section-title' }, 'مكتبتك', items.length ? el('span', { class: 'section-count' }, `${items.length} عمل`) : null),
     el('div', { class: 'section-actions' },
-      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'إضافة عدة مانغا عربية دفعة واحدة من روابط العاشق', onclick: openImportModal }, icon('plus'), 'استيراد دفعة'),
+      el('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'إضافة عدة مانغا عربية دفعة واحدة من الروابط', onclick: openImportModal }, icon('plus'), 'استيراد دفعة'),
       el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { state.library.items = state.library.items || []; loadLibrary(); } }, icon('sync'), 'تحديث')));
   section.append(head);
 
@@ -1312,7 +1551,7 @@ function openImportModal() {
     dir: 'ltr',
     rows: '7',
     spellcheck: 'false',
-    placeholder: 'https://3asq.online/manga/one-piece/\nأو المعرّف مباشرة: asq:one-piece',
+    placeholder: 'الصق رابط المانغا هنا\nرابط واحد في كل سطر',
     'aria-label': 'روابط المانغا للاستيراد',
   });
   const resultBox = el('div', { class: 'import-results hidden' });
@@ -1355,7 +1594,7 @@ function openImportModal() {
     el('div', { class: 'modal-head' },
       el('div', {},
         el('h2', { class: 'modal-title', id: 'import-title' }, 'استيراد دفعة من الروابط'),
-        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'الصق روابط العاشق (أو معرّفاتها) — رابط واحد في كل سطر، حتى 50 رابطًا.')
+        el('p', { class: 'modal-sub', style: { marginBottom: 0 } }, 'الصق روابط المانغا — رابط واحد في كل سطر، حتى 50 رابطًا.')
       ),
       el('button', { class: 'modal-close', type: 'button', 'aria-label': 'إغلاق', onclick: closeModal }, icon('x'))
     ),
@@ -1365,7 +1604,7 @@ function openImportModal() {
       resultBox
     ),
     el('div', { class: 'modal-foot' },
-      el('span', { class: 'modal-note' }, 'روابط العاشق تبدأ بـ 3asq.online/manga/‏.'),
+      el('span', { class: 'modal-note' }, 'يمكنك لصق رابط صفحة المانغا مباشرة.'),
       startBtn
     )
   );
@@ -1515,7 +1754,7 @@ function buildDetailView(d) {
   // ---- hero ----
   const isArabicSource = d.source === 'asq';
   const chips = [];
-  if (isArabicSource) chips.push(el('span', { class: 'chip chip-ready', title: 'فصول هذا العمل مترجمة للعربية من مصدر العاشق' }, 'ترجمة عربية · العاشق'));
+  if (isArabicSource) chips.push(el('span', { class: 'chip chip-ready', title: 'فصول هذا العمل مترجمة للعربية' }, 'ترجمة عربية'));
   if (d.year) chips.push(el('span', { class: 'chip chip-lang' }, d.year));
   if (d.status) chips.push(el('span', { class: 'chip chip-lang' }, MANGA_STATUS[d.status] || d.status));
   (d.tags || []).slice(0, 6).forEach((t) => chips.push(el('span', { class: 'chip chip-soft' }, t)));
@@ -1584,7 +1823,7 @@ function buildDetailView(d) {
     class: 'btn btn-ghost btn-sm',
     type: 'button',
     title: isArabicSource
-      ? 'جلب فصول أقدم من مصدر العاشق (العربية)'
+      ? 'جلب فصول أقدم'
       : 'جلب فصول أقدم',
     onclick: () => loadMoreChapters(d, moreBtn),
   }, icon('download'), 'جلب فصول أقدم');
@@ -1636,7 +1875,7 @@ function buildDetailView(d) {
   const chapters = d.chapters || [];
   const head = el('div', { class: 'section-head' },
     el('h2', { class: 'section-title' }, 'الفصول', el('span', { class: 'section-count' }, `${chapters.length} فصلًا`)),
-    el('div', { class: 'section-actions' }, el('span', { class: 'chip chip-soft' }, icon('clock'), 'نفحص المصدر تلقائيًا كل بضع دقائق'))
+    el('div', { class: 'section-actions' }, el('span', { class: 'chip chip-soft' }, icon('clock'), 'نفحص الفصول الجديدة تلقائيًا كل بضع دقائق'))
   );
   view.append(head);
 
@@ -1645,9 +1884,10 @@ function buildDetailView(d) {
       el('div', { class: 'empty-art' }, '…'),
       el('h3', {}, 'لا توجد فصول متاحة بعد'),
       el('p', {}, isArabicSource
-        ? 'لم نعثر على فصول منشورة لهذا العمل في مصدر العاشق حتى الآن. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.'
+        ? 'لم نعثر على فصول منشورة لهذا العمل حتى الآن. اضغط «مزامنة الآن» لاحقًا للتحقق مجددًا.'
         : 'لا توجد فصول عربية لهذا العمل بعد. اضغط «مزامنة الآن» لاحقًا.')
     ));
+    view.append(renderCommentsSection(d));
     return view;
   }
 
@@ -1669,9 +1909,93 @@ function buildDetailView(d) {
 
   view.append(el('p', { class: 'modal-note', style: { marginTop: '18px', textAlign: 'center' } },
     isArabicSource
-      ? 'الفصول من مصدر العاشق (3asq) بترجمة عربية جاهزة كما نشرها فريق الترجمة الأصلي. تُجلب الصفحات عند فتح الفصل أول مرة ثم تُحفظ للقراءة دون اتصال.'
+      ? 'الفصول بترجمة عربية جاهزة كما نشرها فريق الترجمة الأصلي، والمحتوى مملوك لأصحابه. تُجلب الصفحات عند فتح الفصل أول مرة ثم تُحفظ للقراءة دون اتصال.'
       : 'اضغط على أي فصل لقراءته.'));
+  view.append(renderCommentsSection(d));
   return view;
+}
+
+
+/* --------------------------------------------------------------------------
+   Comments (per manga; plain text only, rendered as text nodes)
+   -------------------------------------------------------------------------- */
+
+function renderCommentsSection(d) {
+  const list = el('div', { class: 'comments-list' },
+    el('span', { class: 'setting-help' }, 'جارٍ تحميل التعليقات…'));
+  const count = el('span', { class: 'section-count' }, '');
+  let offset = 0;
+  const moreBtn = el('button', { class: 'btn btn-ghost btn-sm hidden', type: 'button' },
+    'عرض تعليقات أقدم');
+
+  const commentNode = (c) => {
+    const head = el('div', { class: 'comment-head' },
+      avatarNode(c.user, 'avatar avatar-sm'),
+      el('b', { class: 'comment-author' }, c.user.username),
+      el('span', { class: 'level-badge' }, `${c.user.level_icon || ''} ${c.user.level_title || ''}`),
+      el('span', { class: 'comment-time' }, fmtDate(c.created_at)));
+    if (c.mine) {
+      head.append(el('button', { class: 'btn btn-ghost btn-sm comment-del', type: 'button',
+        title: 'حذف تعليقي', onclick: async () => {
+          if (!window.confirm('حذف هذا التعليق؟')) return;
+          try { await api('/comments/' + c.id, { method: 'DELETE' }); load(true); }
+          catch (e) { toast(e.message, 'error'); }
+        } }, icon('trash')));
+    }
+    // Body is a text node via el(): markup in comments can never execute.
+    return el('article', { class: 'comment' }, head, el('p', { class: 'comment-body' }, c.body));
+  };
+
+  const load = async (reset = false) => {
+    if (reset) { offset = 0; list.replaceChildren(); }
+    try {
+      const data = await api(`/manga/${encodeURIComponent(d.id)}/comments?limit=30&offset=${offset}`);
+      count.textContent = data.total ? `${data.total} تعليق` : '';
+      if (reset && !(data.items || []).length) {
+        list.append(el('p', { class: 'modal-note' }, 'لا توجد تعليقات بعد. كن أول من يعلّق!'));
+      }
+      for (const c of data.items || []) list.append(commentNode(c));
+      offset += (data.items || []).length;
+      moreBtn.classList.toggle('hidden', offset >= (data.total || 0));
+    } catch (e) {
+      list.replaceChildren(el('span', { class: 'setting-help' }, e.message));
+    }
+  };
+  moreBtn.addEventListener('click', () => load(false));
+
+  let composer;
+  if (state.user) {
+    const input = el('textarea', { class: 'comment-input', rows: '3', maxlength: '1000',
+      placeholder: 'شارك رأيك في هذه المانغا…', 'aria-label': 'اكتب تعليقًا' });
+    const post = el('button', { class: 'btn btn-primary btn-sm', type: 'button' }, 'نشر التعليق');
+    post.addEventListener('click', async () => {
+      const text = input.value.trim();
+      if (!text) { input.focus(); return; }
+      post.disabled = true;
+      try {
+        await api(`/manga/${encodeURIComponent(d.id)}/comments`,
+          { method: 'POST', body: { body: text } });
+        input.value = '';
+        toast('نُشر تعليقك ✓', 'success');
+        load(true);
+      } catch (e) { toast(e.message, 'error'); }
+      post.disabled = false;
+    });
+    composer = el('div', { class: 'comment-composer' },
+      avatarNode(state.user, 'avatar avatar-sm'), input, post);
+  } else {
+    composer = el('div', { class: 'comment-login' },
+      el('span', {}, 'سجّل الدخول لتشارك في التعليقات.'),
+      el('button', { class: 'btn btn-primary btn-sm', type: 'button',
+        onclick: () => openAuthModal('login') }, 'تسجيل الدخول'));
+  }
+
+  const section = el('section', { class: 'comments-section' },
+    el('div', { class: 'section-head' },
+      el('h2', { class: 'section-title' }, 'التعليقات', count)),
+    composer, list, moreBtn);
+  load(true);
+  return section;
 }
 
 function chapterStatusChip(ch) {
@@ -2507,7 +2831,7 @@ function loadPagedImage(reader, bust = '') {
     veil.classList.remove('hidden');
     veil.style.background = 'rgba(14,13,12,.92)';
     veil.replaceChildren(
-      el('div', { class: 'error-box', style: { maxWidth: '420px' } }, icon('alert'), el('div', {}, 'تعذّر تحميل هذه الصفحة. قد يكون الفصل غير متاح في المصدر أو أن الاتصال متقطع.')),
+      el('div', { class: 'error-box', style: { maxWidth: '420px' } }, icon('alert'), el('div', {}, 'تعذّر تحميل هذه الصفحة. قد يكون الفصل غير متاح حاليًا أو أن الاتصال متقطع.')),
       el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { reader.retriedFor = null; loadPagedImage(reader, String(Date.now())); } }, icon('sync'), 'إعادة المحاولة')
     );
   };
@@ -3393,7 +3717,7 @@ function renderSettingsModal(s) {
     settingsSection('المتابعة والترجمة',
       settingRow('ترجمة الفصول الجديدة تلقائيًا', 'يسري هذا الخيار على المانغا التي تضيفها لاحقًا. لكل مانغا مفتاحها الخاص في صفحتها.',
         el('label', { class: 'switch' }, auto, el('span', { class: 'switch-track' }))),
-      settingRow('فاصل فحص المصدر', 'كم دقيقة ننتظر بين كل فحص وآخر لاكتشاف الفصول الجديدة (الحد الأدنى دقيقتان).',
+      settingRow('فاصل فحص الفصول الجديدة', 'كم دقيقة ننتظر بين كل فحص وآخر لاكتشاف الفصول الجديدة (الحد الأدنى دقيقتان).',
         el('div', { class: 'field' }, poll)),
       settingRow('مزوّد الترجمة', 'إن فشل المزوّد الأساسي ننتقل تلقائيًا إلى البديل. تُرسل نصوص الحوار فقط إلى خدمة الترجمة.',
         el('div', { class: 'field' }, provider)),
@@ -3483,7 +3807,7 @@ function renderSettingsModal(s) {
    -------------------------------------------------------------------------- */
 
 document.getElementById('nav-settings').addEventListener('click', openSettings);
-document.getElementById('nav-account')?.addEventListener('click', () => openAuthModal(state.user ? 'login' : 'login'));
+document.getElementById('nav-account')?.addEventListener('click', () => { if (state.user) location.hash = '#/profile'; else openAuthModal('login'); });
 loadMe();
 document.getElementById('nav-notifications')?.addEventListener('click', openNotifications);
 

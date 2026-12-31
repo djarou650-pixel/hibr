@@ -65,6 +65,12 @@ def run_migrations() -> None:
         ("jobs", "priority", "INTEGER NOT NULL DEFAULT 0"),
         ("pages", "error", "TEXT"),
         ("manga", "source", "VARCHAR(32) NOT NULL DEFAULT 'asq'"),
+        ("users", "email", "VARCHAR(254)"),
+        ("users", "email_verified", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("users", "avatar_file", "VARCHAR"),
+        ("users", "notify_email", "BOOLEAN NOT NULL DEFAULT TRUE"),
+        ("notifications", "user_id", "INTEGER"),
+        ("notifications", "dedupe_key", "VARCHAR"),
     ]
     inspector = inspect(engine)
     tables = set(inspector.get_table_names())
@@ -74,7 +80,9 @@ def run_migrations() -> None:
         cols = {c["name"] for c in inspector.get_columns(table)}
         if column in cols:
             continue
-        col_ddl = ddl if IS_SQLITE else ddl.replace("DATETIME", "TIMESTAMP")
+        col_ddl = ddl.replace("DATETIME", "TIMESTAMP") if not IS_SQLITE else (
+            ddl.replace("BOOLEAN", "INTEGER").replace("FALSE", "0").replace("TRUE", "1")
+        )
         try:
             with engine.begin() as conn:
                 conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {col_ddl}")
@@ -82,6 +90,18 @@ def run_migrations() -> None:
         except Exception:  # noqa: BLE001
             # Another worker may have added it concurrently.
             logger.warning("migration skipped for %s.%s", table, column, exc_info=True)
+
+
+    # Unique email + notification dedupe (NULLs stay distinct on both engines).
+    for stmt in (
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON users (email)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_notif_user_dedupe ON notifications (user_id, dedupe_key)",
+    ):
+        try:
+            with engine.begin() as conn:
+                conn.exec_driver_sql(stmt)
+        except Exception:  # noqa: BLE001
+            logger.warning("migration index skipped: %s", stmt, exc_info=True)
 
 
 @contextmanager

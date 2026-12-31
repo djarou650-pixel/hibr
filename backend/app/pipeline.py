@@ -20,7 +20,7 @@ from pathlib import Path
 import httpx
 from sqlalchemy import delete, func, select
 
-from . import asq, blobstore, glossary, models
+from . import asq, blobstore, glossary, mailer, models
 from .config import (
     CHAPTERS_DIR,
     COVERS_DIR,
@@ -143,10 +143,25 @@ def _render_options() -> dict:
 NOTIFICATION_KEEP = 200
 
 
-def notify(kind: str, title: str, body: str = "", manga_id: str | None = None, chapter_id: int | None = None) -> None:
-    """Record an event for the notifications feed. Never raises."""
+def notify(kind: str, title: str, body: str = "", manga_id: str | None = None,
+           chapter_id: int | None = None, user_id: int | None = None,
+           dedupe_key: str | None = None) -> bool:
+    """Record an event for the notifications feed. Never raises.
+
+    With user_id the event belongs to that account only; without it, it is a
+    legacy/global event. dedupe_key prevents duplicates per account.
+    """
     try:
         with session_scope() as s:
+            if dedupe_key:
+                exists = s.scalar(
+                    select(models.Notification.id).where(
+                        models.Notification.user_id == user_id,
+                        models.Notification.dedupe_key == dedupe_key,
+                    )
+                )
+                if exists is not None:
+                    return False
             s.add(
                 models.Notification(
                     kind=kind,
@@ -154,27 +169,90 @@ def notify(kind: str, title: str, body: str = "", manga_id: str | None = None, c
                     body=str(body or "")[:800],
                     manga_id=manga_id,
                     chapter_id=chapter_id,
+                    user_id=user_id,
+                    dedupe_key=dedupe_key,
                 )
             )
             s.flush()
-            newest = s.scalar(select(func.max(models.Notification.id)))
-            if newest and newest > NOTIFICATION_KEEP:
-                s.execute(
-                    delete(models.Notification).where(models.Notification.id <= newest - NOTIFICATION_KEEP)
+            # Prune only within the same scope (per account, or global).
+            scope = (models.Notification.user_id == user_id) if user_id else \
+                (models.Notification.user_id.is_(None))
+            newest = s.scalar(select(func.max(models.Notification.id)).where(scope))
+            if newest:
+                keep_from = s.scalar(
+                    select(models.Notification.id).where(scope)
+                    .order_by(models.Notification.id.desc())
+                    .offset(NOTIFICATION_KEEP - 1).limit(1)
                 )
+                if keep_from:
+                    s.execute(delete(models.Notification).where(scope, models.Notification.id < keep_from))
+        return True
     except Exception:  # noqa: BLE001
         logger.warning("could not store notification", exc_info=True)
+        return False
 
 
-def list_notifications(after_id: int = 0, limit: int = 20) -> dict:
+def notify_new_chapters(manga_id: str, manga_title: str, count: int,
+                        chapter_ids: list[int] | None = None) -> int:
+    """Notify every account following this manga (library/favorite).
+
+    Falls back to one legacy/global event when nobody follows it yet, so the
+    pre-accounts device feed keeps working. Verified-email followers who
+    opted in also get an email (sent in a background thread).
+    """
+    title = f"فصول جديدة في «{manga_title}»"
+    body = f"نزل {count} فصلًا جديدًا في «{manga_title}»."
+    marker = max(chapter_ids) if chapter_ids else count
+    dedupe = f"new_chapter:{manga_id}:{marker}"
+    emails: list[tuple[str, str]] = []
+    try:
+        with session_scope() as s:
+            follower_ids = list(s.scalars(
+                select(models.UserManga.user_id).where(models.UserManga.manga_id == manga_id)
+            ))
+            for uid in follower_ids:
+                user = s.get(models.User, uid)
+                if user is not None and user.email and user.email_verified and user.notify_email:
+                    emails.append((user.email, user.username))
+    except Exception:  # noqa: BLE001
+        logger.warning("could not load followers for %s", manga_id, exc_info=True)
+        follower_ids = []
+    if not follower_ids:
+        notify("new_chapter", title, body, manga_id=manga_id, dedupe_key=dedupe)
+        return 0
+    created = 0
+    for uid in follower_ids:
+        if notify("new_chapter", title, body, manga_id=manga_id,
+                  chapter_id=(chapter_ids[-1] if chapter_ids else None),
+                  user_id=uid, dedupe_key=dedupe):
+            created += 1
+    if emails and mailer.smtp_configured():
+        def _send_all() -> None:
+            for email, username in emails:
+                mailer.send_new_chapter_email(email, username, manga_title, count)
+        threading.Thread(target=_send_all, name="hibr-mail", daemon=True).start()
+    return created
+
+
+def _notif_scope(user_id: int | None):
+    if user_id:
+        return models.Notification.user_id == user_id
+    return models.Notification.user_id.is_(None)
+
+
+def list_notifications(after_id: int = 0, limit: int = 20, user_id: int | None = None) -> dict:
     limit = max(1, min(int(limit or 20), 100))
+    scope = _notif_scope(user_id)
     with session_scope() as s:
-        query = select(models.Notification).order_by(models.Notification.id.desc())
+        query = select(models.Notification).where(scope).order_by(models.Notification.id.desc())
         if after_id > 0:
-            query = select(models.Notification).where(models.Notification.id > after_id).order_by(models.Notification.id.asc())
+            query = (select(models.Notification)
+                     .where(scope, models.Notification.id > after_id)
+                     .order_by(models.Notification.id.asc()))
         rows = list(s.scalars(query.limit(limit if after_id <= 0 else 100)))
         unread = s.scalar(
-            select(func.count()).select_from(models.Notification).where(models.Notification.read == False)  # noqa: E712
+            select(func.count()).select_from(models.Notification)
+            .where(scope, models.Notification.read == False)  # noqa: E712
         ) or 0
     return {
         "items": [
@@ -194,12 +272,16 @@ def list_notifications(after_id: int = 0, limit: int = 20) -> dict:
     }
 
 
-def mark_notifications_read(ids: list[int] | None = None, mark_all: bool = False) -> int:
+def mark_notifications_read(ids: list[int] | None = None, mark_all: bool = False,
+                            user_id: int | None = None) -> int:
+    scope = _notif_scope(user_id)
     with session_scope() as s:
         if mark_all:
-            rows = list(s.scalars(select(models.Notification).where(models.Notification.read == False)))  # noqa: E712
+            rows = list(s.scalars(select(models.Notification)
+                                  .where(scope, models.Notification.read == False)))  # noqa: E712
         elif ids:
-            rows = list(s.scalars(select(models.Notification).where(models.Notification.id.in_([int(i) for i in ids[:200]]))))
+            rows = list(s.scalars(select(models.Notification)
+                                  .where(scope, models.Notification.id.in_([int(i) for i in ids[:200]]))))
         else:
             rows = []
         for row in rows:
@@ -1561,12 +1643,7 @@ def _sync_asq_manga(manga_id: str, manga_title: str, *, initial: bool, existing_
                     genuinely_new += 1
     _record_sync_meta(manga_id, genuinely_new)
     if genuinely_new:
-        notify(
-            "new_chapter",
-            f"فصول عربية جديدة في «{manga_title}»",
-            f"نزل {genuinely_new} فصلًا عربيًا جديدًا في «{manga_title}».",
-            manga_id=manga_id,
-        )
+        notify_new_chapters(manga_id, manga_title, genuinely_new, chapter_ids)
     return {
         "added": added,
         "queued": 0,
@@ -1652,7 +1729,7 @@ def add_to_library(manga_id: str, auto_translate: bool | None = None) -> dict:
     """Add an Arabic-source manga to the library and import its chapters."""
     raw = str(manga_id or "").strip()
     if "mangadex" in raw.lower():
-        raise asq.AsqError("تمت إزالة MangaDex؛ ابحث عن العمل في المصدر العربي")
+        raise asq.AsqError("ابحث عن العمل بالعربية أو الصق رابطه")
     canonical = raw if asq.is_asq_id(raw) else asq.PREFIX + asq.slug_of(raw)
     return _add_asq_to_library(canonical, auto_translate=False)
 

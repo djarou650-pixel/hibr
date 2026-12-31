@@ -95,7 +95,7 @@ def slug_of(value: str) -> str:
         m = re.search(r"/manga/([^/?#]+)", s)
         s = m.group(1) if m else ""
     if not _SLUG_RE.match(s):
-        raise AsqError("معرّف مانغا غير صالح لمصدر العاشق")
+        raise AsqError("معرّف مانغا غير صالح")
     return s
 
 
@@ -322,6 +322,9 @@ def parse_manga_page(page: str, slug: str = "") -> dict:
         if m:
             description = _text(m.group(1))
 
+    # Never surface the source's own name in user-visible text.
+    description = re.sub(r"\s*(?:مانجا\s+)?العاشق\s*", " ", description)
+    description = re.sub(r"\s*3asq(?:\.online)?\s*", " ", description, flags=re.I).strip()
     return {
         "id": PREFIX + slug if slug else None,
         "title": title,
@@ -383,7 +386,7 @@ def parse_chapters(fragment: str, slug: str) -> list[dict]:
                 "language": "ar",
                 "pages": 0,
                 "publish_at": None,
-                "group_name": "العاشق",
+                "group_name": "",
                 "external_url": None,
                 "source_base_url": url,
             }
@@ -447,9 +450,9 @@ def _get(url: str, *, referer: str | None = None, timeout: float | None = None) 
     try:
         resp = _client().get(url, headers=_request_headers(referer), timeout=timeout or REQUEST_TIMEOUT)
     except Exception as exc:  # noqa: BLE001
-        raise AsqError(f"تعذّر الاتصال بموقع العاشق: {exc}") from exc
+        raise AsqError(f"تعذّر الاتصال بالمصدر: {exc}") from exc
     if resp.status_code != 200:
-        raise AsqError(f"موقع العاشق رد بخطأ HTTP {resp.status_code}")
+        raise AsqError(f"المصدر رد بخطأ HTTP {resp.status_code}")
     return resp
 
 
@@ -467,9 +470,9 @@ def search(query: str, limit: int = 20) -> list[dict]:
             headers=_request_headers(BASE_URL + "/", ajax=True),
         )
     except Exception as exc:  # noqa: BLE001
-        raise AsqError(f"تعذّر الاتصال بموقع العاشق: {exc}") from exc
+        raise AsqError(f"تعذّر الاتصال بالمصدر: {exc}") from exc
     if resp.status_code != 200:
-        raise AsqError(f"موقع العاشق رد بخطأ HTTP {resp.status_code}")
+        raise AsqError(f"المصدر رد بخطأ HTTP {resp.status_code}")
     try:
         payload = resp.json()
     except Exception:  # noqa: BLE001
@@ -477,7 +480,7 @@ def search(query: str, limit: int = 20) -> list[dict]:
     items = parse_search(payload, limit=limit)
     if not items and not (isinstance(payload, dict) and payload.get("success") is True):
         # Site sometimes answers with an error object instead of JSON.
-        raise AsqError("تعذّر البحث في مصدر العاشق حاليًا")
+        raise AsqError("تعذّر البحث حاليًا، حاول بعد قليل")
     _cache_put(f"search:{q.lower()}:{limit}", items)
     return [dict(x) for x in items]
 
@@ -536,9 +539,9 @@ def get_chapters(manga_id: str) -> list[dict]:
             headers=_request_headers(referer, ajax=True),
         )
     except Exception as exc:  # noqa: BLE001
-        raise AsqError(f"تعذّر الاتصال بموقع العاشق: {exc}") from exc
+        raise AsqError(f"تعذّر الاتصال بالمصدر: {exc}") from exc
     if resp.status_code != 200:
-        raise AsqError(f"موقع العاشق رد بخطأ HTTP {resp.status_code}")
+        raise AsqError(f"المصدر رد بخطأ HTTP {resp.status_code}")
     items = parse_chapters(resp.text, slug)
     if items:
         _cache_put(f"chapters:{slug}", items)
@@ -554,7 +557,7 @@ def get_chapter_pages(chapter_url: str) -> list[str]:
     page = _get(chapter_url, referer=BASE_URL + "/").text
     urls = parse_chapter_images(page)
     if not urls:
-        raise AsqError("لم نعثر على صفحات هذا الفصل في موقع العاشق")
+        raise AsqError("لم نعثر على صفحات هذا الفصل")
     _cache_put(f"pages:{chapter_url}", urls)
     return list(urls)
 
@@ -569,16 +572,16 @@ def download_file(url: str, dest: Path, referer: str | None = None, retries: int
         try:
             with _client().stream("GET", url, headers=_request_headers(referer or BASE_URL + "/")) as resp:
                     if resp.status_code != 200:
-                        raise AsqError(f"فشل تحميل الصورة من العاشق (HTTP {resp.status_code})")
+                        raise AsqError(f"فشل تحميل الصورة (HTTP {resp.status_code})")
                     ctype = (resp.headers.get("content-type") or "").lower()
                     if "text/html" in ctype:
-                        raise AsqError("أعاد العاشق صفحة ويب بدل الصورة")
+                        raise AsqError("أعاد المصدر صفحة ويب بدل الصورة")
                     with open(tmp, "wb") as fh:
                         for chunk in resp.iter_bytes(chunk_size=128 * 1024):
                             if chunk:
                                 fh.write(chunk)
             if tmp.stat().st_size < 200:
-                raise AsqError("ملف الصورة من العاشق فارغ")
+                raise AsqError("ملف الصورة فارغ")
             for rename_attempt in range(4):
                 try:
                     tmp.replace(dest)
@@ -590,7 +593,7 @@ def download_file(url: str, dest: Path, referer: str | None = None, retries: int
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             time.sleep(0.6 * (attempt + 1))
-    raise AsqError(f"تعذّر تحميل الصورة من العاشق: {last_error}")
+    raise AsqError(f"تعذّر تحميل الصورة: {last_error}")
 
 
 def fetch_cover(remote_url: str | None, dest: Path) -> bool:
