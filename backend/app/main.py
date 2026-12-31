@@ -172,7 +172,7 @@ def _require_user(session, request: Request | None) -> models.User:
 def _require_admin(session, request: Request | None) -> models.User:
     user = _require_user(session, request)
     if not auth.is_admin(session, user):
-        raise HTTPException(status_code=403, detail="هذا الإجراء للمشرف فقط")
+        raise HTTPException(status_code=403, detail="هذا الإجراء لمدير الموقع فقط")
     return user
 
 
@@ -2882,7 +2882,7 @@ def admin_ban_user(user_id: int, request: Request,
                                 detail="لا يمكنك حظر نفسك")
         if auth.is_admin(s, target):
             raise HTTPException(status_code=403,
-                                detail="لا يمكن حظر مشرف آخر")
+                                detail="لا يمكن حظر مدير موقع آخر")
         already = bool(target.is_banned)
         target.is_banned = True
         target.banned_at = models.utcnow()

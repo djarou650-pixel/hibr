@@ -1538,7 +1538,7 @@ function buildProfileView(data) {
     avatarWrap, fileInput,
     el('div', { class: 'profile-id' },
       el('h1', { class: 'profile-name' }, user.username,
-        user.is_admin ? el('span', { class: 'admin-badge' }, 'مشرف') : null),
+        user.is_admin ? el('span', { class: 'admin-badge' }, 'مدير الموقع') : null),
       el('p', { class: 'modal-note' },
         `عضو منذ ${fmtDate(user.created_at)}`,
         user.email ? ` · ${user.email}${user.email_verified ? ' ✓' : ''}` : ''),
@@ -2701,7 +2701,7 @@ async function toggleBanUser(author, after) {
 
 function banToggleButton(author, after) {
   return el('button', { class: 'btn btn-ghost btn-sm comment-mod', type: 'button',
-    title: author.is_banned ? 'رفع الحظر عن هذا الكاتب' : 'حظر هذا الكاتب (مشرف)',
+    title: author.is_banned ? 'رفع الحظر عن هذا الكاتب' : 'حظر هذا الكاتب (مدير الموقع)',
     onclick: () => toggleBanUser(author, after) },
     author.is_banned ? 'رفع الحظر' : 'حظر الكاتب');
 }
@@ -2713,7 +2713,7 @@ function buildAdminReportsSection() {
   const section = el('section', { class: 'profile-card admin-reports' },
     el('h3', { class: 'profile-card-title' }, 'بلاغات التعليقات', count),
     el('p', { class: 'modal-note' },
-      'أنت مشرف: راجع البلاغات المعلّقة، ثم تجاهل البلاغ أو احذف التعليق أو احظر كاتبه.'),
+      'أنت مدير الموقع: راجع البلاغات المعلّقة، ثم تجاهل البلاغ أو احذف التعليق أو احظر كاتبه.'),
     list);
 
   const resolve = async (report, action, btn) => {
@@ -2786,7 +2786,7 @@ function renderCommentsSection(d) {
     const head = el('div', { class: 'comment-head' },
       avatarNode(c.user, 'avatar avatar-sm'),
       el('b', { class: 'comment-author' }, c.user.username),
-      c.user.is_admin ? el('span', { class: 'admin-badge' }, 'مشرف') : null,
+      c.user.is_admin ? el('span', { class: 'admin-badge' }, 'مدير الموقع') : null,
       c.user.is_banned ? el('span', { class: 'banned-badge' }, 'محظور') : null,
       el('span', { class: 'level-badge' }, `${c.user.level_icon || ''} ${c.user.level_title || ''}`),
       el('span', { class: 'comment-time' }, fmtDate(c.created_at)));
@@ -2813,7 +2813,7 @@ function renderCommentsSection(d) {
     }
     if (c.mine || isAdmin) {
       actions.append(el('button', { class: 'btn btn-ghost btn-sm comment-del', type: 'button',
-        title: c.mine ? 'حذف تعليقي' : 'حذف التعليق (مشرف)', onclick: async () => {
+        title: c.mine ? 'حذف تعليقي' : 'حذف التعليق (مدير الموقع)', onclick: async () => {
           if (!window.confirm('حذف هذا التعليق؟')) return;
           try { await api('/comments/' + c.id, { method: 'DELETE' }); load(true); }
           catch (e) { toast(e.message, 'error'); }
