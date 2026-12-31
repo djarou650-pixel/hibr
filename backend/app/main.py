@@ -531,10 +531,10 @@ def _send_code_for_user(session, user: models.User, *, force: bool = False) -> d
     """Issue + email a verification code; report delivery state honestly."""
     code, cooldown = auth.issue_email_code(session, user, force=force)
     if code is None:
-        return {"sent": False, "configured": mailer.smtp_configured(),
+        return {"sent": False, "configured": mailer.email_configured(),
                 "cooldown_seconds": cooldown, "email": user.email}
     sent, error = mailer.send_verification_code(user.email, user.username, code)
-    result = {"sent": sent, "configured": mailer.smtp_configured(), "email": user.email}
+    result = {"sent": sent, "configured": mailer.email_configured(), "email": user.email}
     if error:
         result["error"] = error
     if mailer.dev_echo():
@@ -1287,7 +1287,7 @@ def get_settings() -> dict:
         "blob_persistence": blobstore.enabled(),
         "cron_configured": bool(os.getenv("HIBR_CRON_TOKEN", "").strip()),
         "pin_required": bool(os.getenv("HIBR_ACCESS_PIN", "").strip()),
-        "email_configured": mailer.smtp_configured(),
+        "email_configured": mailer.email_configured(),
         "sources": [
             {"key": "asq", "label": "ترجمات عربية"},
         ],

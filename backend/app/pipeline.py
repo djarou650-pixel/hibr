@@ -226,7 +226,7 @@ def notify_new_chapters(manga_id: str, manga_title: str, count: int,
                   chapter_id=(chapter_ids[-1] if chapter_ids else None),
                   user_id=uid, dedupe_key=dedupe):
             created += 1
-    if emails and mailer.smtp_configured():
+    if emails and mailer.email_configured():
         def _send_all() -> None:
             for email, username in emails:
                 mailer.send_new_chapter_email(email, username, manga_title, count)
