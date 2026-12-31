@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ar" dir="rtl" data-theme="dark">
+<html lang="ar" dir="rtl" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
@@ -31,18 +31,18 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <script>
-    /* Theme init (before CSS paints): default dark ink; stored choice wins.
+    /* Theme init (before CSS paints): default light cream paper (original design); stored choice wins.
        Toggle contract for app.js: document.documentElement.dataset.theme =
-       'dark' | 'light' and localStorage 'hibr.theme' with the same value. */
+       'dark' | 'light' and localStorage 'hibr.theme2' with the same value. */
     try {
-      var t = localStorage.getItem('hibr.theme');
+      var t = localStorage.getItem('hibr.theme2');
       if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-    } catch (e) { /* storage unavailable: keep dark default */ }
+    } catch (e) { /* storage unavailable: keep light default */ }
   </script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Aref+Ruqaa:wght@700&family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=10" />
+  <link rel="stylesheet" href="/styles.css?v=11" />
 </head>
 <body>
   <!-- Icon sprite -->
@@ -149,6 +149,6 @@
   <noscript>
     <div class="noscript">يحتاج «حِبْر» إلى تفعيل JavaScript للعمل.</div>
   </noscript>
-  <script src="/app.js?v=10" defer></script>
+  <script src="/app.js?v=11" defer></script>
 </body>
 </html>

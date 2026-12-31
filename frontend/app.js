@@ -101,16 +101,16 @@ function storageSet(key, value) {
   } catch { /* storage may be unavailable */ }
 }
 
-/* ---- theme (dark default, light via html[data-theme="light"]) ---- */
+/* ---- theme (light cream default like the original design; dark opt-in) ---- */
 
 function getTheme() {
-  return storageGet('hibr.theme', 'dark') === 'light' ? 'light' : 'dark';
+  return storageGet('hibr.theme2', 'light') === 'dark' ? 'dark' : 'light';
 }
 
 function applyTheme(theme, save = false) {
   const next = theme === 'light' ? 'light' : 'dark';
   document.documentElement.dataset.theme = next;
-  if (save) storageSet('hibr.theme', next);
+  if (save) storageSet('hibr.theme2', next);
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', next === 'light' ? '#f7f1e6' : '#1b1916');
   const btn = document.getElementById('nav-theme');
