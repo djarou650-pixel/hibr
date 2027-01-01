@@ -3674,9 +3674,16 @@ img, video, svg { max-width: 100%; }
 @media(max-width:640px){.profile-stats{grid-template-columns:repeat(3,1fr)}.profile-stat b{font-size:24px}
  .profile-head{justify-content:center;text-align:center}.profile-actions{justify-content:center}}
 
+/* Cover badges: small corner pills only. Never set both top and bottom
+   (that stretches the pill over the whole cover). */
 .cover-wrap{position:relative}
-.cover-wrap .badge{position:absolute;top:10px;inset-inline-start:10px}
-.cover-wrap .badge:nth-of-type(2){top:42px}
-.cover-wrap .badge:nth-of-type(3){top:74px}
-.cover-wrap .badge:nth-of-type(4){top:106px}
+.cover-wrap .badge{position:absolute;top:8px;bottom:auto;inset-inline-start:8px;
+ height:auto;max-width:calc(100% - 16px);white-space:nowrap;overflow:hidden;
+ text-overflow:ellipsis;font-size:11px;padding:2px 8px;line-height:1.6}
+.cover-wrap .badge:nth-of-type(2){top:40px}
+.cover-wrap .badge:nth-of-type(3){top:72px}
+.cover-wrap .badge:nth-of-type(4){top:104px}
+/* Language badge pinned to bottom corner; higher specificity than the
+   nth-of-type stacking above so top stays auto (no vertical stretch). */
+.cover-wrap .badge.badge-ar{top:auto;bottom:8px;inset-inline-start:8px}
 .detail-cover,.continue-cover,.featured-cover{position:relative;overflow:hidden}

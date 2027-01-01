@@ -541,9 +541,23 @@ function fmtDate(iso) {
   }
 }
 
+function cleanTitle(t) {
+  let s = String(t || '').trim();
+  if (!s || /^[-—–_\s]+$/.test(s) || s.toLowerCase() === 'null') return '';
+  // Source titles sometimes mix Arabic + Japanese/Korean segments:
+  // keep the Arabic segment(s) only.
+  const parts = s.split(/[,،|/]/).map((x) => x.trim()).filter(Boolean);
+  if (parts.length > 1) {
+    const arabic = parts.filter((x) => /[\u0600-\u06FF]/.test(x));
+    const cjk = parts.some((x) => /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/.test(x));
+    if (arabic.length && cjk) s = arabic.join('، ');
+  }
+  return s;
+}
+
 function displayTitle(m) {
   if (!m) return 'بدون عنوان';
-  return (m.title_ar && m.title_ar.trim()) || (m.title && m.title.trim()) || 'بدون عنوان';
+  return cleanTitle(m.title_ar) || cleanTitle(m.title) || 'بدون عنوان';
 }
 
 function firstLetter(s) {
