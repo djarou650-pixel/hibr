@@ -1118,7 +1118,30 @@ function avatarNode(user, cls = 'avatar') {
     style: { background: `hsl(${hash} 45% 38%)` } }, firstLetter(name));
 }
 
+async function performLogout() {
+  try { await api('/auth/logout', { method: 'POST' }); } catch { /* token cleared locally regardless */ }
+  setToken('');
+  state.user = null;
+  state.library.items = null;
+  state.home = null;
+  notifState.unread = 0;
+  updateNotifBadge();
+  updateAccountNav();
+  closeModal();
+  toast('تم تسجيل الخروج.', 'success');
+  if (state.route.name === 'profile') location.hash = '#/';
+  else if (state.route.name === 'library') render();
+}
+
+function logoutButton(cls = 'btn btn-danger-ghost btn-lg auth-submit') {
+  const btn = el('button', { class: cls, type: 'button' }, icon('logout'), 'تسجيل الخروج');
+  btn.addEventListener('click', () => { btn.disabled = true; performLogout(); });
+  return btn;
+}
+
 function updateAccountNav() {
+  const logoutBtn = document.getElementById('nav-logout');
+  if (logoutBtn) logoutBtn.classList.toggle('hidden', !state.user);
   const settingsBtn = document.getElementById('nav-settings');
   if (settingsBtn) settingsBtn.classList.toggle('hidden', !(state.user && state.user.is_admin));
   const btn = document.getElementById('nav-account');
@@ -1191,15 +1214,19 @@ function openAuthModal(mode = 'login') {
     resend.addEventListener('click', async () => {
       resend.disabled = true;
       try {
-        await api('/auth/resend-code', { method: 'POST' });
-        toast('أُرسل رمز جديد إلى بريدك.', 'success');
+        const d = await api('/auth/resend-code', { method: 'POST' });
+        if (d.email_verification && d.email_verification.sent) {
+          toast('أُرسل رمز جديد إلى بريدك.', 'success');
+        } else {
+          showError('تعذّر إرسال الرمز الآن. تحقق من بريدك ثم حاول بعد قليل.');
+        }
       } catch (e) { showError(e.message); }
       resend.disabled = false;
     });
     later.addEventListener('click', closeModal);
     const note = verification && verification.sent
       ? `أرسلنا رمز تأكيد إلى ${state.user.email}. أدخله هنا لتفعيل إشعارات البريد.`
-      : 'حسابك جاهز للاستخدام. يمكنك تأكيد بريدك لاحقًا من ملفك الشخصي.';
+      : 'بريدك غير مؤكد بعد. اضغط «إعادة إرسال الرمز» ليصلك رمز جديد، ثم أدخله هنا.';
     body.replaceChildren(
       el('div', { class: 'auth-profile' }, avatarNode(state.user, 'avatar avatar-lg'),
         el('div', {}, el('b', {}, state.user.username),
@@ -1338,21 +1365,12 @@ function openAuthModal(mode = 'login') {
     const profileBtn = el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button' },
       'الملف الشخصي ومستوى القراءة');
     profileBtn.addEventListener('click', () => { closeModal(); location.hash = '#/profile'; });
-    const logout = el('button', { class: 'btn btn-danger-ghost btn-lg auth-submit', type: 'button' }, 'تسجيل الخروج');
-    logout.addEventListener('click', async () => {
-      try { await api('/auth/logout', { method: 'POST' }); } catch { /* */ }
-      setToken('');
-      state.user = null;
-      state.library.items = null;
-      state.home = null;
-      notifState.unread = 0;
-      updateNotifBadge();
-      updateAccountNav();
-      closeModal();
-      toast('تم تسجيل الخروج.', 'success');
-      if (state.route.name === 'profile') location.hash = '#/';
-      else if (state.route.name === 'library') render();
-    });
+    const verifyBtn = (state.user.email && !state.user.email_verified)
+      ? el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button',
+          onclick: () => drawVerify({ sent: false }) },
+          'تأكيد البريد / إعادة إرسال الرمز')
+      : null;
+    const logout = logoutButton();
     body.replaceChildren(
       el('div', { class: 'auth-profile' }, avatarNode(state.user, 'avatar avatar-lg'),
         el('div', {}, el('b', {}, state.user.username),
@@ -1360,7 +1378,7 @@ function openAuthModal(mode = 'login') {
             state.user.email
               ? state.user.email + (state.user.email_verified ? ' ✓ مؤكد' : ' — غير مؤكد بعد')
               : 'لم تضف بريدًا إلكترونيًا بعد'))),
-      profileBtn, logout);
+      profileBtn, verifyBtn, logout);
   } else {
     draw();
   }
@@ -1597,7 +1615,8 @@ function buildProfileView(data) {
           onclick: () => fileInput.click() }, icon('edit'), 'تغيير الصورة'),
         removeAvatar,
         el('a', { class: 'btn btn-ghost btn-sm', href: '#/library' }, icon('book'), 'مكتبتي'),
-        el('a', { class: 'btn btn-ghost btn-sm', href: '#/history' }, icon('history'), 'سجل القراءة')))));
+        el('a', { class: 'btn btn-ghost btn-sm', href: '#/history' }, icon('history'), 'سجل القراءة'),
+        logoutButton('btn btn-danger-ghost btn-sm profile-logout-sm')))));
   const tabs = el('nav', { class: 'profile-tabs', 'aria-label': 'أقسام الملف الشخصي' },
     [['#/library', 'book', 'مكتبتي'], ['#/history', 'history', 'سجل القراءة'],
      ['#/discover', 'compass', 'اكتشف'], ['#/latest', 'clock', 'أحدث الفصول']]
@@ -1622,11 +1641,20 @@ function buildProfileView(data) {
     sendBtn.addEventListener('click', async () => {
       sendBtn.disabled = true;
       try {
-        const d = await api('/me/email', { method: 'POST', body: { email: emailInput.value.trim() } });
-        state.user = d.user;
-        toast(d.email_verification && d.email_verification.sent
-          ? 'أُرسل رمز التأكيد إلى بريدك.'
-          : 'حُفظ بريدك. يمكنك طلب الرمز لاحقًا من هنا.', 'success');
+        const entered = emailInput.value.trim().toLowerCase();
+        // Same unverified email: dedicated resend endpoint (server cooldown).
+        // New/changed email: save it first, which issues the first code.
+        const d = (user.email && entered === user.email.toLowerCase())
+          ? await api('/auth/resend-code', { method: 'POST' })
+          : await api('/me/email', { method: 'POST', body: { email: entered } });
+        if (d.user) state.user = d.user;
+        if (d.email_verification && d.email_verification.sent) {
+          toast('أُرسل رمز التأكيد إلى بريدك. أدخله في الخانة التالية.', 'success');
+        } else if (d.email_verification && d.email_verification.cooldown_seconds) {
+          toast(`انتظر ${d.email_verification.cooldown_seconds} ثانية قبل طلب رمز جديد.`, 'info');
+        } else {
+          toast('تعذّر إرسال الرمز الآن. حاول مرة أخرى بعد قليل.', 'error');
+        }
         renderProfileView();
       } catch (e) { toast(e.message, 'error'); sendBtn.disabled = false; }
     });
@@ -1658,7 +1686,11 @@ function buildProfileView(data) {
     el('span', { class: 'switch-track' }),
     el('span', {}, 'إشعار بالبريد عند نزول فصل جديد لمانغا أتابعها')));
   const settingsBox = el('div', { id: 'profile-settings', class: 'profile-settings' });
-  settingsBox.append(el('h2', { class: 'section-title profile-settings-title' }, icon('settings'), 'الإعدادات'), emailBox, buildPushOptIn({ card: true }));
+  const accountBox = el('section', { class: 'profile-card profile-account-card' },
+    el('h3', { class: 'profile-card-title' }, 'الحساب'),
+    el('p', { class: 'modal-note' }, `أنت مسجّل الدخول باسم ${user.username}.`),
+    logoutButton('btn btn-danger-ghost btn-lg profile-logout-btn'));
+  settingsBox.append(el('h2', { class: 'section-title profile-settings-title' }, icon('settings'), 'الإعدادات'), emailBox, buildPushOptIn({ card: true }), accountBox);
   view.append(settingsBox);
   if (user.is_admin) view.append(buildAdminStatsSection(), buildAdminReportsSection());
   return view;
@@ -6134,6 +6166,7 @@ function initChrome() {
 
 document.getElementById('nav-settings').addEventListener('click', openSettings);
 document.getElementById('nav-account')?.addEventListener('click', () => { if (state.user) location.hash = '#/profile'; else openAuthModal('login'); });
+document.getElementById('nav-logout')?.addEventListener('click', performLogout);
 loadMe();
 document.getElementById('nav-notifications')?.addEventListener('click', openNotifications);
 

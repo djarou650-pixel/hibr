@@ -3693,3 +3693,12 @@ img, video, svg { max-width: 100%; }
 .rank-item{contain-intrinsic-size:auto 96px}
 .home-section{content-visibility:auto;contain-intrinsic-size:auto 480px}
 @media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}
+
+/* v22: always-visible logout (header + profile) */
+.nav-logout{color:#ffb4a2}
+.nav-logout:hover{background:rgba(196,69,45,.28);color:var(--cream)}
+.nav-logout.hidden{display:none!important}
+.profile-logout-btn{width:100%;min-height:54px;border:2px solid var(--danger,#b3261e);
+ background:rgba(179,38,30,.07);box-shadow:3px 3px 0 var(--ink)}
+.profile-logout-sm{border:2px solid rgba(179,38,30,.55);min-height:44px}
+.profile-account-card{margin-top:18px}

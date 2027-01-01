@@ -3172,12 +3172,16 @@ def set_my_email(body: EmailBody, request: Request) -> dict:
             models.User.email == email, models.User.id != user.id))
         if other is not None:
             raise HTTPException(status_code=409, detail="هذا البريد مسجل لحساب آخر")
-        if user.email != email:
+        changed = user.email != email
+        if changed:
             user.email = email
             user.email_verified = False
             s.flush()
+        # Force only for a new/changed address; re-submitting the same
+        # unverified email respects the resend cooldown (no mail spam).
         verification = ({"sent": False, "already_verified": True}
-                        if user.email_verified else _send_code_for_user(s, user, force=True))
+                        if user.email_verified
+                        else _send_code_for_user(s, user, force=changed))
         return {"user": _serialize_user(s, user), "email_verification": verification}
 
 

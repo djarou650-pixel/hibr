@@ -18,7 +18,7 @@
  */
 'use strict';
 
-const CACHE_VERSION = 'v11';
+const CACHE_VERSION = 'v12';
 const PAGES_CACHE = 'hibr-pages-v1';
 const COVERS_CACHE = 'hibr-covers-v1'; // preserved across versions: covers never refetch on update
 const PAGES_CACHE_MAX = 120;
@@ -28,8 +28,8 @@ const RUNTIME_CACHE = `hibr-runtime-${CACHE_VERSION}`;
 const SHELL_URLS = [
   '/',
   '/index.html',
-  '/app.js?v=21',
-  '/styles.css?v=21',
+  '/app.js?v=22',
+  '/styles.css?v=22',
   '/manifest.webmanifest',
   '/favicon.svg',
   '/icon-192.png',

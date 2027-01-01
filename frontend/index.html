@@ -44,8 +44,8 @@
   <link rel="dns-prefetch" href="https://fonts.googleapis.com" />
   <link rel="dns-prefetch" href="https://fonts.gstatic.com" />
   <link href="https://fonts.googleapis.com/css2?family=Aref+Ruqaa:wght@700&family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/styles.css?v=21" />
-  <link rel="preload" href="/app.js?v=21" as="script" />
+  <link rel="stylesheet" href="/styles.css?v=22" />
+  <link rel="preload" href="/app.js?v=22" as="script" />
 </head>
 <body>
   <!-- Icon sprite -->
@@ -85,6 +85,7 @@
     <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M19.1 4.9l-1.7 1.7M6.6 17.4l-1.7 1.7"/></symbol>
     <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/></symbol>
     <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7M6 9.5V20h12V9.5M10 20v-5h4v5"/></symbol>
+    <symbol id="i-logout" viewBox="0 0 24 24"><path d="M14 4h5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-5"/><path d="M4 12h11M11 7l5 5-5 5"/></symbol>
     <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/></symbol>
     <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8-5.2-2.7-5.2 2.7 1-5.8L3.5 9.7l5.9-.9z"/></symbol>
     <symbol id="i-heart" viewBox="0 0 24 24"><path d="M12 20.5S4 15.5 4 9.8A4.6 4.6 0 0 1 12 6.6a4.6 4.6 0 0 1 8 3.2c0 5.7-8 10.7-8 10.7z"/></symbol>
@@ -113,6 +114,9 @@
         </button>
         <button type="button" class="nav-link" id="nav-account" aria-label="الحساب">
           <svg class="icon"><use href="#i-book"></use></svg><span>تسجيل الدخول</span>
+        </button>
+        <button type="button" class="nav-link nav-logout hidden" id="nav-logout" aria-label="تسجيل الخروج" title="تسجيل الخروج">
+          <svg class="icon"><use href="#i-logout"></use></svg><span>تسجيل الخروج</span>
         </button>
         <button type="button" class="nav-link" id="nav-theme" aria-label="تبديل المظهر الفاتح والداكن" title="المظهر: داكن / فاتح">
           <svg class="icon icon-sun"><use href="#i-sun"></use></svg><svg class="icon icon-moon"><use href="#i-moon"></use></svg><span>المظهر</span>
@@ -152,6 +156,6 @@
   <noscript>
     <div class="noscript">يحتاج «حِبْر» إلى تفعيل JavaScript للعمل.</div>
   </noscript>
-  <script src="/app.js?v=21" defer></script>
+  <script src="/app.js?v=22" defer></script>
 </body>
 </html>
