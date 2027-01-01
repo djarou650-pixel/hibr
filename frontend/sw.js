@@ -18,8 +18,9 @@
  */
 'use strict';
 
-const CACHE_VERSION = 'v9';
+const CACHE_VERSION = 'v10';
 const PAGES_CACHE = 'hibr-pages-v1';
+const COVERS_CACHE = 'hibr-covers-v1'; // preserved across versions: covers never refetch on update
 const PAGES_CACHE_MAX = 120;
 const SHELL_CACHE = `hibr-shell-${CACHE_VERSION}`;
 const RUNTIME_CACHE = `hibr-runtime-${CACHE_VERSION}`;
@@ -27,8 +28,8 @@ const RUNTIME_CACHE = `hibr-runtime-${CACHE_VERSION}`;
 const SHELL_URLS = [
   '/',
   '/index.html',
-  '/app.js?v=17',
-  '/styles.css?v=17',
+  '/app.js?v=20',
+  '/styles.css?v=20',
   '/manifest.webmanifest',
   '/favicon.svg',
   '/icon-192.png',
@@ -65,7 +66,7 @@ self.addEventListener('activate', (event) => {
         keys
           .filter((key) => key.startsWith('hibr-')
             && key !== SHELL_CACHE && key !== RUNTIME_CACHE
-            && key !== PAGES_CACHE)
+            && key !== PAGES_CACHE && key !== COVERS_CACHE)
           .map((key) => caches.delete(key)),
       ))
       .then(() => self.clients.claim()),
@@ -258,11 +259,15 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/covers/')) {
     // Covers are immutable: cache-first, no revalidation round-trip.
     event.respondWith((async () => {
-      const cache = await caches.open(RUNTIME_CACHE);
+      const cache = await caches.open(COVERS_CACHE);
       const cached = await cache.match(request);
       if (cached) return cached;
       const response = await fetch(request);
-      if (response.ok) cache.put(request, response.clone());
+      if (response.ok) {
+        await cache.put(request, response.clone());
+        const keys = await cache.keys();
+        if (keys.length > 400) await Promise.all(keys.slice(0, keys.length - 400).map((k) => cache.delete(k)));
+      }
       return response;
     })());
     return;

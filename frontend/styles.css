@@ -644,7 +644,7 @@ img {
   position: relative;
   cursor: pointer;
   outline: none;
-  animation: card-in 0.4s ease both;
+  
 }
 
 @keyframes card-in {
@@ -3687,3 +3687,9 @@ img, video, svg { max-width: 100%; }
    nth-of-type stacking above so top stays auto (no vertical stretch). */
 .cover-wrap .badge.badge-ar{top:auto;bottom:8px;inset-inline-start:8px}
 .detail-cover,.continue-cover,.featured-cover{position:relative;overflow:hidden}
+
+/* Perceived-speed: offscreen cards/sections skip layout+paint. */
+.manga-card,.rank-item{content-visibility:auto;contain-intrinsic-size:auto 320px}
+.rank-item{contain-intrinsic-size:auto 96px}
+.home-section{content-visibility:auto;contain-intrinsic-size:auto 480px}
+@media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}

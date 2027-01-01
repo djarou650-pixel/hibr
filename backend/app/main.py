@@ -64,6 +64,11 @@ async def lifespan(_app: FastAPI):
     # thread) so the first reader after a deploy does not pay the rebuild.
     response_cache.schedule_refresh(
         "home:public", _home_public_payload, delay=3.0)
+    for _period in ("weekly", "daily", "all"):
+        response_cache.schedule_refresh(
+            f"rankings:{_period}:50",
+            lambda period=_period: _rankings_payload(period, 50, set()),
+            delay=5.0)
     if IS_SQLITE and os.getenv("RENDER"):
         logger.warning(
             "DATABASE IS EPHEMERAL SQLITE on Render: accounts, library and "
@@ -921,6 +926,11 @@ def ping() -> dict:
     """
     response_cache.schedule_refresh(
         "home:public", _home_public_payload, delay=1.0)
+    for _period in ("weekly", "daily", "all"):
+        response_cache.schedule_refresh(
+            f"rankings:{_period}:50",
+            lambda period=_period: _rankings_payload(period, 50, set()),
+            delay=2.0)
     return {"ok": True, "app": "hibr"}
 
 
@@ -2574,10 +2584,56 @@ def get_chapter_page(chapter_id: int, index: int, request: Request,
                                  "private, max-age=604800, immutable")
 
 
+_COVER_MEM: dict[str, bytes] = {}
+_COVER_MEM_BYTES = 0
+_COVER_MEM_MAX = 24 * 1024 * 1024
+_COVER_MEM_LOCK = threading.Lock()
+
+
+def _cover_mem_get(manga_id: str) -> bytes | None:
+    with _COVER_MEM_LOCK:
+        data = _COVER_MEM.pop(manga_id, None)
+        if data is not None:
+            _COVER_MEM[manga_id] = data  # LRU touch
+        return data
+
+
+def _cover_mem_put(manga_id: str, data: bytes) -> None:
+    global _COVER_MEM_BYTES
+    if not data or len(data) > 2 * 1024 * 1024:
+        return
+    with _COVER_MEM_LOCK:
+        old = _COVER_MEM.pop(manga_id, None)
+        if old:
+            _COVER_MEM_BYTES -= len(old)
+        _COVER_MEM[manga_id] = data
+        _COVER_MEM_BYTES += len(data)
+        while _COVER_MEM_BYTES > _COVER_MEM_MAX and _COVER_MEM:
+            _k, _v = next(iter(_COVER_MEM.items()))
+            del _COVER_MEM[_k]
+            _COVER_MEM_BYTES -= len(_v)
+
+
 @app.get("/api/covers/{manga_id}")
 def get_cover(manga_id: str, request: Request):
     if not _is_valid_manga_id(manga_id):
         raise HTTPException(status_code=404, detail="not found")
+    # Fast path: memory, then local disk — NO database round-trip.
+    # (Every cover used to query Neon; dozens in parallel = heavy page.)
+    mem = _cover_mem_get(manga_id)
+    if mem:
+        return _cached_bytes_response(
+            request, mem, "image/jpeg",
+            "public, max-age=31536000, immutable")
+    _fast = COVERS_DIR / pipeline.cover_cache_name(manga_id)
+    try:
+        if _fast.exists() and _fast.stat().st_size > 0:
+            _cover_mem_put(manga_id, _fast.read_bytes())
+            return _cached_file_response(
+                request, _fast, "image/jpeg",
+                "public, max-age=31536000, immutable")
+    except OSError:
+        pass
     is_asq = asq.is_asq_id(manga_id)
     with session_scope() as s:
         manga = s.get(models.Manga, manga_id)
@@ -2621,8 +2677,12 @@ def get_cover(manga_id: str, request: Request):
             path = None
     if path is None or not path.exists():
         raise HTTPException(status_code=404, detail="cover not found")
+    try:
+        _cover_mem_put(manga_id, path.read_bytes())
+    except OSError:
+        pass
     return _cached_file_response(request, path, "image/jpeg",
-                                 "public, max-age=604800, immutable")
+                                 "public, max-age=31536000, immutable")
 
 
 @app.get("/api/settings")

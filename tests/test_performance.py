@@ -152,7 +152,7 @@ class PerformanceTests(unittest.TestCase):
             stale = self.client.get("/api/home")
             self.assertEqual(stale.headers["x-hibr-cache"], "stale")
             self.assertEqual(stale.json()["popular"][0]["title"], "M0")
-            self.assertTrue(response_cache.wait_idle(5))
+            self.assertTrue(response_cache.wait_idle(15))
         fresh = self.client.get("/api/home")
         self.assertEqual(fresh.headers["x-hibr-cache"], "fresh")
         self.assertEqual(fresh.json()["popular"][0]["title"], "M0-new")
@@ -193,7 +193,7 @@ class PerformanceTests(unittest.TestCase):
     def test_ping_schedules_home_prewarm(self):
         with mock.patch.dict(os.environ, {"HIBR_DISABLE_WORKER": "0"}):
             self.assertEqual(self.client.get("/api/ping").status_code, 200)
-            self.assertTrue(response_cache.wait_idle(5))
+            self.assertTrue(response_cache.wait_idle(15))
         with count_sql() as counts:
             home = self.client.get("/api/home")
         self.assertEqual(home.headers["x-hibr-cache"], "fresh")

@@ -447,6 +447,7 @@ const apiCache = new Map();
 const CACHEABLE = ['/home','/discover','/latest-chapters','/rankings','/library','/me/profile','/me/history'];
 function cacheKey(path){ return path + '|' + (getToken() ? 'u' : 'g'); }
 function clearApiCache(){ apiCache.clear(); }
+function hasCachedApi(path){ const h=apiCache.get(cacheKey(path)); return Boolean(h && Date.now()-h.at<600000); }
 
 async function api(path, opts = {}, retried = false) {
   const { method = 'GET', body, fresh = false } = opts;
@@ -1892,7 +1893,7 @@ function renderHomeSection(title, items, opts = {}) {
   const row = el('div', { class: 'home-row' });
   // Render 18 cards first (36+36 covers was heavy on phones); the rest
   // are already in the payload, one tap away, no extra request.
-  const INITIAL = 18;
+  const INITIAL = 12;
   const renderCards = (list, offset) => list.forEach((item, i) => {
     const idx = offset + i;
     const card = el('article', { class: 'manga-card home-card' });
@@ -4993,7 +4994,7 @@ function renderDiscoverView() {
   };
   let seq = 0;
 
-  const resultsRegion = el('div', { id: 'discover-results' }, skeletonGrid(12));
+  const resultsRegion = el('div', { id: 'discover-results' }, skeletonGrid(6));
   const genreSelect = el('select', { class: 'library-sort', 'aria-label': 'التصنيف' },
     el('option', { value: '' }, 'كل التصنيفات'));
   const knownGenres = Array.from(new Set([
@@ -5120,7 +5121,13 @@ function renderDiscoverView() {
     if (!append || !gridEl) {
       loadedIds = new Set();
       gridEl = null;
-      resultsRegion.replaceChildren(skeletonGrid(12));
+      const q0 = new URLSearchParams();
+      if (filters.genre) q0.set('genre', filters.genre);
+      if (filters.status) q0.set('status', filters.status);
+      if (filters.sort) q0.set('sort', filters.sort);
+      if (filters.year) q0.set('year', filters.year);
+      q0.set('page', String(filters.page));
+      if (!hasCachedApi(`/discover?${q0}`)) resultsRegion.replaceChildren(skeletonGrid(6));
     }
     const q = new URLSearchParams();
     if (filters.genre) q.set('genre', filters.genre);
@@ -5279,7 +5286,7 @@ function renderRankingsView() {
 
   async function load() {
     const mine = ++seq;
-    region.replaceChildren(skeletonRows(8));
+    if (!hasCachedApi(`/rankings?period=${encodeURIComponent(period)}&limit=50`)) region.replaceChildren(skeletonRows(8));
     const { data, error } = await apiSafe(`/rankings?period=${encodeURIComponent(period)}&limit=50`);
     if (mine !== seq || state.route.name !== 'rankings') return;
     const items = error ? [] : asItems(data);
@@ -5296,7 +5303,7 @@ function renderRankingsView() {
       return;
     }
     const list = el('ol', { class: 'rank-list' });
-    items.forEach((raw, idx) => {
+    const renderRankItems = (slice, offset) => slice.forEach((raw, i) => { const idx = offset + i;
       const item = normalizeManga(raw);
       const rank = Number(raw.rank ?? raw.position) || idx + 1;
       const rating = ratingOf(item);
@@ -5336,12 +5343,14 @@ function renderRankingsView() {
           item.in_library ? 'فتح' : 'أضف إلى مكتبتي', icon('chevron-left')));
       list.append(row);
     });
+    renderRankItems(items.slice(0, 20), 0);
+    const rankMore = items.length > 20 ? el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { renderRankItems(items.slice(20), 20); rankMore.remove(); } }, `عرض المزيد (${items.length - 20})`) : null;
     region.replaceChildren(
       data && data.fallback
         ? el('p', { class: 'modal-note', role: 'status' },
             'لا توجد مشاهدات كافية في هذه الفترة بعد — نعرض الأكثر شعبية من المصدر.')
         : null,
-      list);
+      list, rankMore);
   }
 
   app.replaceChildren(el('div', { class: 'view' },
@@ -6184,6 +6193,12 @@ window.addEventListener('appinstalled', () => {
   toast('ثُبّت حِبْر كتطبيق على جهازك.', 'success');
 });
 
+/* Prefetch section data on nav intent (touch/hover) so the tap feels instant. */
+(function prefetchNav(){
+  const map = { '#/discover': '/discover?page=1', '#/latest': '/latest-chapters?limit=40&offset=0', '#/rankings': '/rankings?period=weekly&limit=50', '#/': '/home' };
+  document.addEventListener('pointerover', (e) => { const a = e.target.closest && e.target.closest('a[href^="#/"]'); const p = a && map[a.getAttribute('href')]; if (p && !hasCachedApi(p)) api(p).catch(() => {}); }, { passive: true });
+  document.addEventListener('touchstart', (e) => { const a = e.target.closest && e.target.closest('a[href^="#/"]'); const p = a && map[a.getAttribute('href')]; if (p && !hasCachedApi(p)) api(p).catch(() => {}); }, { passive: true });
+})();
 initChrome();
 state.route = parseRoute();
 render();
