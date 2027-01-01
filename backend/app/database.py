@@ -112,6 +112,19 @@ def run_migrations() -> None:
             logger.warning("migration skipped for %s.%s", table, column, exc_info=True)
 
 
+    # Email verification removed (owner request): existing accounts with an
+    # email on file are treated as verified so nobody is blocked or nagged.
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "UPDATE users SET email_verified = TRUE "
+                "WHERE email IS NOT NULL AND email_verified = FALSE"
+                if not IS_SQLITE else
+                "UPDATE users SET email_verified = 1 "
+                "WHERE email IS NOT NULL AND email_verified = 0")
+    except Exception:  # noqa: BLE001
+        logger.warning("migration email_verified backfill skipped", exc_info=True)
+
     # Unique email + notification dedupe (NULLs stay distinct on both engines).
     # manga_views / ratings are new tables made by create_all (called before
     # run_migrations in the lifespan); these indexes also cover databases

@@ -1192,50 +1192,6 @@ function openAuthModal(mode = 'login') {
     syncPushSubscription();
   };
 
-  const drawVerify = (verification) => {
-    const code = el('input', { class: 'auth-input code-input', type: 'text', inputmode: 'numeric',
-      autocomplete: 'one-time-code', maxlength: '6', placeholder: 'رمز التأكيد (6 أرقام)',
-      'aria-label': 'رمز التأكيد' });
-    const error = el('div', { class: 'error-box hidden' }, icon('alert'), el('div', {}));
-    const submit = el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button' }, 'تأكيد البريد');
-    const resend = el('button', { class: 'btn btn-ghost auth-submit', type: 'button' }, 'إعادة إرسال الرمز');
-    const later = el('button', { class: 'btn btn-ghost auth-submit', type: 'button' }, 'سأؤكد لاحقًا');
-    const showError = (msg) => { error.classList.remove('hidden'); error.lastChild.textContent = msg; };
-    submit.addEventListener('click', async () => {
-      submit.disabled = true;
-      try {
-        const d = await api('/auth/verify-email', { method: 'POST', body: { code: code.value.trim() } });
-        state.user = d.user;
-        updateAccountNav();
-        closeModal();
-        toast('تم تأكيد بريدك الإلكتروني ✓', 'success');
-      } catch (e) { showError(e.message); submit.disabled = false; }
-    });
-    resend.addEventListener('click', async () => {
-      resend.disabled = true;
-      try {
-        const d = await api('/auth/resend-code', { method: 'POST' });
-        if (d.email_verification && d.email_verification.sent) {
-          toast('أُرسل رمز جديد إلى بريدك.', 'success');
-        } else {
-          showError('تعذّر إرسال الرمز الآن. تحقق من بريدك ثم حاول بعد قليل.');
-        }
-      } catch (e) { showError(e.message); }
-      resend.disabled = false;
-    });
-    later.addEventListener('click', closeModal);
-    const note = verification && verification.sent
-      ? `أرسلنا رمز تأكيد إلى ${state.user.email}. أدخله هنا لتفعيل إشعارات البريد.`
-      : 'بريدك غير مؤكد بعد. اضغط «إعادة إرسال الرمز» ليصلك رمز جديد، ثم أدخله هنا.';
-    body.replaceChildren(
-      el('div', { class: 'auth-profile' }, avatarNode(state.user, 'avatar avatar-lg'),
-        el('div', {}, el('b', {}, state.user.username),
-          el('div', { class: 'modal-note' }, note))),
-      error, code, submit, resend, later);
-    code.focus();
-  };
-
-
   const drawForgot = (prefill = '') => {
     const identifier = el('input', { class: 'auth-input', type: 'text',
       autocomplete: 'username', placeholder: 'اسم المستخدم أو البريد الإلكتروني',
@@ -1248,7 +1204,7 @@ function openAuthModal(mode = 'login') {
       'aria-label': 'كلمة المرور الجديدة' });
     const error = el('div', { class: 'error-box hidden' }, icon('alert'), el('div', {}));
     const note = el('p', { class: 'modal-note' },
-      'اكتب اسم المستخدم أو بريدك، وسنرسل رمزًا إلى بريدك المؤكد إن وُجد حساب به.');
+      'اكتب اسم المستخدم أو بريدك، وسنحاول إرسال رمز إلى بريدك المسجل إن وُجد حساب به. إن لم يصلك الرمز، تواصل مع مدير الموقع.');
     const sendBtn = el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button' },
       'إرسال رمز إعادة التعيين');
     const resetBtn = el('button', { class: 'btn btn-primary btn-lg auth-submit hidden', type: 'button' },
@@ -1262,7 +1218,7 @@ function openAuthModal(mode = 'login') {
       try {
         const d = await api('/auth/forgot-password',
           { method: 'POST', body: { identifier: identifier.value.trim() } });
-        note.textContent = d.message || 'إن وُجد حساب بهذا الاسم أو البريد وله بريد مؤكد، فقد أرسلنا إليه رمزًا.';
+        note.textContent = d.message || 'إن وُجد حساب بهذا الاسم أو البريد وله بريد مسجل، سنحاول إرسال رمز إليه. إن لم يصلك، تواصل مع مدير الموقع.';
         code.classList.remove('hidden');
         newPassword.classList.remove('hidden');
         resetBtn.classList.remove('hidden');
@@ -1302,7 +1258,7 @@ function openAuthModal(mode = 'login') {
       placeholder: isLogin ? 'اسم المستخدم أو البريد الإلكتروني' : 'اسم المستخدم',
       'aria-label': isLogin ? 'اسم المستخدم أو البريد' : 'اسم المستخدم' });
     const email = el('input', { class: 'auth-input', type: 'email', autocomplete: 'email',
-      placeholder: 'البريد الإلكتروني (Gmail مثلًا)', 'aria-label': 'البريد الإلكتروني', dir: 'ltr' });
+      placeholder: 'البريد الإلكتروني (اختياري)', 'aria-label': 'البريد الإلكتروني (اختياري)', dir: 'ltr' });
     const password = el('input', { class: 'auth-input', type: 'password',
       autocomplete: isLogin ? 'current-password' : 'new-password',
       placeholder: 'كلمة المرور (8 أحرف على الأقل)', 'aria-label': 'كلمة المرور' });
@@ -1323,7 +1279,7 @@ function openAuthModal(mode = 'login') {
     const doSubmit = async () => {
       // Inline validation before any network call.
       if (username.value.trim().length < 3) { showError('اكتب اسم المستخدم أو بريدك الإلكتروني.'); username.focus(); return; }
-      if (!isLogin && !/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email.value.trim())) {
+      if (!isLogin && email.value.trim() && !/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email.value.trim())) {
         showError('اكتب بريدًا إلكترونيًا صحيحًا (مثال: name@gmail.com).'); email.focus(); return;
       }
       if (password.value.length < 8) { showError('كلمة المرور 8 أحرف على الأقل.'); password.focus(); return; }
@@ -1332,12 +1288,11 @@ function openAuthModal(mode = 'login') {
       try {
         const payload = { username: username.value.trim(), password: password.value,
           remember: isLogin ? remember.checked : true };
-        if (!isLogin) payload.email = email.value.trim();
+        if (!isLogin && email.value.trim()) payload.email = email.value.trim();
         const d = await api(isLogin ? '/auth/login' : '/auth/register',
           { method: 'POST', body: payload });
         finishLogin(d, isLogin);
-        if (!isLogin && !d.user.email_verified) drawVerify(d.email_verification);
-        else closeModal();
+        closeModal();
       } catch (e) {
         error.classList.remove('hidden');
         error.lastChild.textContent = e.message;
@@ -1357,7 +1312,7 @@ function openAuthModal(mode = 'login') {
         onclick: () => drawForgot(username.value.trim()) }, 'نسيت كلمة المرور؟') : null,
       el('p', { class: 'modal-note' }, isLogin
         ? 'يمكنك الدخول باسم المستخدم أو ببريدك الإلكتروني.'
-        : 'سنرسل رمز تأكيد إلى بريدك لتفعيل إشعارات الفصول الجديدة.'));
+        : 'البريد اختياري ولا يحتاج تأكيدًا؛ يفيدك فقط لاسترجاع كلمة المرور وإشعارات الفصول الجديدة.'));
     username.focus();
   };
 
@@ -1365,20 +1320,13 @@ function openAuthModal(mode = 'login') {
     const profileBtn = el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button' },
       'الملف الشخصي ومستوى القراءة');
     profileBtn.addEventListener('click', () => { closeModal(); location.hash = '#/profile'; });
-    const verifyBtn = (state.user.email && !state.user.email_verified)
-      ? el('button', { class: 'btn btn-primary btn-lg auth-submit', type: 'button',
-          onclick: () => drawVerify({ sent: false }) },
-          'تأكيد البريد / إعادة إرسال الرمز')
-      : null;
     const logout = logoutButton();
     body.replaceChildren(
       el('div', { class: 'auth-profile' }, avatarNode(state.user, 'avatar avatar-lg'),
         el('div', {}, el('b', {}, state.user.username),
           el('div', { class: 'modal-note' },
-            state.user.email
-              ? state.user.email + (state.user.email_verified ? ' ✓ مؤكد' : ' — غير مؤكد بعد')
-              : 'لم تضف بريدًا إلكترونيًا بعد'))),
-      profileBtn, verifyBtn, logout);
+            state.user.email || 'لم تضف بريدًا إلكترونيًا (اختياري)'))),
+      profileBtn, logout);
   } else {
     draw();
   }
@@ -1609,7 +1557,7 @@ function buildProfileView(data) {
         user.is_admin ? el('span', { class: 'admin-badge' }, 'مدير الموقع') : null),
       el('p', { class: 'modal-note' },
         `عضو منذ ${fmtDate(user.created_at)}`,
-        user.email ? ` · ${user.email}${user.email_verified ? ' ✓' : ''}` : ''),
+        user.email ? ` · ${user.email}` : ''),
       el('div', { class: 'profile-actions' },
         el('button', { class: 'btn btn-ghost btn-sm', type: 'button',
           onclick: () => fileInput.click() }, icon('edit'), 'تغيير الصورة'),
@@ -1629,50 +1577,28 @@ function buildProfileView(data) {
   // ---- email + notifications settings ----
   const emailBox = el('section', { class: 'profile-card' },
     el('h3', { class: 'profile-card-title' }, 'البريد الإلكتروني والإشعارات'));
-  if (user.email && user.email_verified) {
-    emailBox.append(el('p', { class: 'modal-note' }, `بريدك ${user.email} مؤكد ✓`));
-  } else {
+  {
     const emailInput = el('input', { class: 'auth-input', type: 'email', dir: 'ltr',
-      placeholder: 'name@gmail.com', value: user.email || '', 'aria-label': 'البريد الإلكتروني' });
-    const codeInput = el('input', { class: 'auth-input code-input', type: 'text', inputmode: 'numeric',
-      maxlength: '6', placeholder: 'رمز التأكيد', 'aria-label': 'رمز التأكيد' });
-    const sendBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button' },
-      user.email ? 'إعادة إرسال الرمز' : 'إضافة البريد وإرسال الرمز');
-    sendBtn.addEventListener('click', async () => {
-      sendBtn.disabled = true;
+      placeholder: 'name@gmail.com', value: user.email || '', 'aria-label': 'البريد الإلكتروني (اختياري)' });
+    const saveBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button' }, 'حفظ البريد');
+    saveBtn.addEventListener('click', async () => {
+      const entered = emailInput.value.trim().toLowerCase();
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(entered)) {
+        toast('اكتب بريدًا إلكترونيًا صحيحًا.', 'error'); return;
+      }
+      saveBtn.disabled = true;
       try {
-        const entered = emailInput.value.trim().toLowerCase();
-        // Same unverified email: dedicated resend endpoint (server cooldown).
-        // New/changed email: save it first, which issues the first code.
-        const d = (user.email && entered === user.email.toLowerCase())
-          ? await api('/auth/resend-code', { method: 'POST' })
-          : await api('/me/email', { method: 'POST', body: { email: entered } });
+        const d = await api('/me/email', { method: 'POST', body: { email: entered } });
         if (d.user) state.user = d.user;
-        if (d.email_verification && d.email_verification.sent) {
-          toast('أُرسل رمز التأكيد إلى بريدك. أدخله في الخانة التالية.', 'success');
-        } else if (d.email_verification && d.email_verification.cooldown_seconds) {
-          toast(`انتظر ${d.email_verification.cooldown_seconds} ثانية قبل طلب رمز جديد.`, 'info');
-        } else {
-          toast('تعذّر إرسال الرمز الآن. حاول مرة أخرى بعد قليل.', 'error');
-        }
+        toast('حُفظ بريدك. لا يحتاج أي تأكيد.', 'success');
         renderProfileView();
-      } catch (e) { toast(e.message, 'error'); sendBtn.disabled = false; }
-    });
-    const verifyBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, 'تأكيد الرمز');
-    verifyBtn.addEventListener('click', async () => {
-      try {
-        const d = await api('/auth/verify-email', { method: 'POST', body: { code: codeInput.value.trim() } });
-        state.user = d.user;
-        toast('تم تأكيد بريدك ✓', 'success');
-        renderProfileView();
-      } catch (e) { toast(e.message, 'error'); }
+      } catch (e) { toast(e.message, 'error'); saveBtn.disabled = false; }
     });
     emailBox.append(
       el('p', { class: 'modal-note' }, user.email
-        ? 'بريدك غير مؤكد بعد. أكّده لتفعيل إشعارات الفصول الجديدة على بريدك.'
-        : 'أضف بريدك (Gmail مثلًا) لتأكيد حسابك واستقبال إشعارات الفصول الجديدة.'),
-      el('div', { class: 'profile-inline' }, emailInput, sendBtn),
-      user.email ? el('div', { class: 'profile-inline' }, codeInput, verifyBtn) : null);
+        ? 'بريدك محفوظ ولا يحتاج تأكيدًا. يمكنك تغييره هنا.'
+        : 'البريد اختياري ولا يحتاج تأكيدًا؛ يفيدك لاسترجاع كلمة المرور وإشعارات الفصول الجديدة.'),
+      el('div', { class: 'profile-inline' }, emailInput, saveBtn));
   }
   const notifyToggle = el('input', { type: 'checkbox', checked: Boolean(user.notify_email) });
   notifyToggle.addEventListener('change', async () => {
@@ -2796,18 +2722,44 @@ function buildDetailView(d) {
   }
 
   const list = el('div', { class: 'chapter-list' });
+  let visibleChapters = chapters;
   let shownChapters = 0;
   const renderChapterBatch = () => {
-    const next = chapters.slice(shownChapters, shownChapters + 60);
+    const next = visibleChapters.slice(shownChapters, shownChapters + 60);
     for (const ch of next) list.append(buildChapterRow(ch, d));
     shownChapters += next.length;
-    if (shownChapters < chapters.length) {
+    if (!visibleChapters.length) {
+      list.append(el('div', { class: 'empty' }, el('p', {}, 'لا توجد فصول مطابقة لبحثك.')));
+    } else if (shownChapters < visibleChapters.length) {
       const more = el('button', { class: 'btn btn-ghost', type: 'button', style: { margin: '14px auto', display: 'block' },
         onclick: () => { more.remove(); renderChapterBatch(); } },
-        `عرض المزيد من الفصول (${chapters.length - shownChapters} متبقٍ)`);
+        `عرض المزيد من الفصول (${visibleChapters.length - shownChapters} متبقٍ)`);
       list.append(more);
     }
   };
+  const chapterSearch = el('input', { class: 'auth-input chapter-search', type: 'search',
+    inputmode: 'search', placeholder: 'ابحث برقم الفصل أو عنوانه…',
+    'aria-label': 'بحث في الفصول' });
+  let sortAsc = false;
+  const sortBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, 'الأحدث أولًا');
+  const applyChapterFilter = () => {
+    const q = chapterSearch.value.trim().toLowerCase();
+    visibleChapters = chapters.filter((ch) => !q
+      || String(ch.number).toLowerCase().includes(q)
+      || String(ch.title || '').toLowerCase().includes(q));
+    if (sortAsc) visibleChapters = [...visibleChapters].sort((a, b) =>
+      (parseFloat(a.number) || 0) - (parseFloat(b.number) || 0));
+    shownChapters = 0;
+    list.replaceChildren();
+    renderChapterBatch();
+  };
+  chapterSearch.addEventListener('input', applyChapterFilter);
+  sortBtn.addEventListener('click', () => {
+    sortAsc = !sortAsc;
+    sortBtn.textContent = sortAsc ? 'الأقدم أولًا' : 'الأحدث أولًا';
+    applyChapterFilter();
+  });
+  view.append(el('div', { class: 'chapter-tools' }, chapterSearch, sortBtn));
   renderChapterBatch();
   view.append(list);
 
@@ -5856,7 +5808,7 @@ const ADMIN_STAT_LABELS = {
   favorites: 'المفضلة', favorites_count: 'المفضلة',
   reports: 'البلاغات', pending_reports: 'البلاغات المعلّقة', reports_count: 'البلاغات',
   reports_pending: 'بلاغات معلّقة', users_banned: 'مستخدمون محظورون',
-  users_email_verified: 'بريد مؤكد', library_entries: 'عناصر المكتبات',
+  users_email_verified: 'لديهم بريد', library_entries: 'عناصر المكتبات',
   views_today: 'مشاهدات اليوم', views_week: 'مشاهدات الأسبوع',
   rating_average: 'متوسط التقييم',
   notifications: 'الإشعارات', notifications_count: 'الإشعارات',

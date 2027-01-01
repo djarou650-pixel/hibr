@@ -971,6 +971,13 @@ def ping() -> dict:
 # ---------------------------------------------------------------------------
 
 def _send_code_for_user(session, user: models.User, *, force: bool = False) -> dict:
+    """Dormant: email verification was removed at the owner's request.
+
+    Kept for compatibility; never sends a verification code anymore.
+    The mailer itself stays in place for password-reset attempts.
+    """
+    return {"sent": False, "required": False, "email": user.email}
+    # pragma: no cover - legacy body below is unreachable
     """Issue + email a verification code; report delivery state honestly."""
     code, cooldown = auth.issue_email_code(session, user, force=force)
     if code is None:
@@ -990,22 +997,23 @@ def auth_register(body: AuthBody) -> dict:
     try:
         username = auth.validate_username(body.username)
         password = auth.validate_password(body.password)
-        email = auth.validate_email(body.email or "")
+        email = auth.validate_email(body.email) if (body.email or "").strip() else None
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     with session_scope() as s:
         if s.scalar(select(models.User).where(func.lower(models.User.username) == username.lower())) is not None:
             raise HTTPException(status_code=409, detail="اسم المستخدم مستخدم بالفعل، جرّب اسمًا آخر")
-        if s.scalar(select(models.User).where(models.User.email == email)) is not None:
+        if email and s.scalar(select(models.User).where(models.User.email == email)) is not None:
             raise HTTPException(status_code=409, detail="هذا البريد مسجل بالفعل، سجّل الدخول به")
         first_user = s.scalar(select(models.User.id)) is None
-        user = models.User(username=username, email=email,
+        # No email verification: an optional email is accepted as-is.
+        user = models.User(username=username, email=email, email_verified=True,
                            password_hash=auth.hash_password(password))
         s.add(user)
         s.flush()
         claimed = auth.claim_legacy_library(s, user) if first_user else 0
         token = auth.create_session(s, user)
-        verification = _send_code_for_user(s, user, force=True)
+        verification = {"sent": False, "required": False, "email": email}
         return {"token": token, "user": _serialize_user(s, user),
                 "claimed_legacy": claimed, "email_verification": verification}
 
@@ -1047,51 +1055,30 @@ def auth_me(request: Request) -> dict:
 
 @app.post("/api/auth/verify-email")
 def auth_verify_email(body: VerifyEmailBody, request: Request) -> dict:
-    # Errors are raised after the session commits so failed attempts and
-    # expired/exhausted codes are persisted (attempt limit cannot be reset
-    # by rolling back).
-    error: str | None = None
-    result: dict | None = None
+    """Dormant: verification removed; any logged-in user is already fine."""
     with session_scope() as s:
         user = _require_user(s, request)
-        if user.email_verified:
-            result = {"ok": True, "user": _serialize_user(s, user)}
-        elif not user.email:
-            error = "أضف بريدك الإلكتروني أولًا من ملفك الشخصي"
-        else:
-            try:
-                ok = auth.verify_email_code(s, user, body.code)
-            except ValueError as exc:
-                error = str(exc)
-            else:
-                if ok:
-                    result = {"ok": True, "user": _serialize_user(s, user)}
-                else:
-                    error = "رمز التأكيد غير صحيح"
-    if error:
-        raise HTTPException(status_code=400, detail=error)
-    return result
+        if not user.email_verified:
+            user.email_verified = True
+            s.flush()
+        return {"ok": True, "required": False, "user": _serialize_user(s, user)}
 
 
 @app.post("/api/auth/resend-code")
 def auth_resend_code(request: Request) -> dict:
+    """Dormant: no verification codes are sent anymore."""
     with session_scope() as s:
         user = _require_user(s, request)
-        if not user.email:
-            raise HTTPException(status_code=400, detail="أضف بريدك الإلكتروني أولًا من ملفك الشخصي")
-        if user.email_verified:
-            return {"ok": True, "already_verified": True}
-        result = _send_code_for_user(s, user)
-        if result.get("cooldown_seconds"):
-            raise HTTPException(
-                status_code=429,
-                detail=f"انتظر {result['cooldown_seconds']} ثانية قبل طلب رمز جديد")
-        return {"ok": True, "email_verification": result}
+        if not user.email_verified:
+            user.email_verified = True
+            s.flush()
+        return {"ok": True, "required": False, "already_verified": True,
+                "email_verification": {"sent": False, "required": False}}
 
 
 _GENERIC_RESET_MESSAGE = (
-    "إن وُجد حساب بهذا الاسم أو البريد وله بريد مؤكد، "
-    "فقد أرسلنا إليه رمز إعادة تعيين كلمة المرور."
+    "إن وُجد حساب بهذا الاسم أو البريد وله بريد مسجل، سنحاول إرسال رمز "
+    "إعادة تعيين كلمة المرور إليه. إن لم يصلك الرمز، تواصل مع مدير الموقع."
 )
 
 
@@ -1111,13 +1098,14 @@ def auth_forgot_password(body: ForgotPasswordBody) -> dict:
     """Request a password-reset code by email.
 
     Always answers with the same generic message so the endpoint cannot be
-    used to discover whether an account/email exists. A code is only issued
-    and sent when the account exists and has a verified email.
+    used to discover whether an account/email exists. A code is attempted
+    only when the account exists and has an email on file (verification is
+    no longer required); delivery is not guaranteed and the copy says so.
     """
     result: dict = {"ok": True, "message": _GENERIC_RESET_MESSAGE}
     with session_scope() as s:
         user = _user_by_identifier(s, body.identifier)
-        if user is not None and user.email and user.email_verified:
+        if user is not None and user.email:
             code, _cooldown = auth.issue_email_code(s, user, purpose="password_reset")
             if code is not None:
                 mailer.send_password_reset_code(user.email, user.username, code)
@@ -1135,7 +1123,7 @@ def auth_reset_password(body: ResetPasswordBody) -> dict:
     error: str | None = None
     with session_scope() as s:
         user = _user_by_identifier(s, body.identifier)
-        if user is None or not user.email or not user.email_verified:
+        if user is None or not user.email:
             error = "الرمز غير صحيح أو انتهت صلاحيته، اطلب رمزًا جديدًا"
         else:
             try:
@@ -2298,7 +2286,7 @@ def admin_stats(request: Request) -> dict:
             "users": count(models.User),
             "users_banned": count(models.User, models.User.is_banned == True),  # noqa: E712
             "users_email_verified": count(
-                models.User, models.User.email_verified == True),  # noqa: E712
+                models.User, models.User.email.isnot(None)),
             "manga": count(models.Manga),
             "catalog_manga": count(
                 models.Manga, models.Manga.catalog_only == True),  # noqa: E712
@@ -3161,7 +3149,7 @@ def patch_my_profile(body: ProfileBody, request: Request) -> dict:
 
 @app.post("/api/me/email")
 def set_my_email(body: EmailBody, request: Request) -> dict:
-    """Add/change email (existing accounts without one) and send a code."""
+    """Add/change email. No verification code is required or sent."""
     try:
         email = auth.validate_email(body.email)
     except ValueError as exc:
@@ -3172,16 +3160,10 @@ def set_my_email(body: EmailBody, request: Request) -> dict:
             models.User.email == email, models.User.id != user.id))
         if other is not None:
             raise HTTPException(status_code=409, detail="هذا البريد مسجل لحساب آخر")
-        changed = user.email != email
-        if changed:
-            user.email = email
-            user.email_verified = False
-            s.flush()
-        # Force only for a new/changed address; re-submitting the same
-        # unverified email respects the resend cooldown (no mail spam).
-        verification = ({"sent": False, "already_verified": True}
-                        if user.email_verified
-                        else _send_code_for_user(s, user, force=changed))
+        user.email = email
+        user.email_verified = True
+        s.flush()
+        verification = {"sent": False, "required": False, "email": email}
         return {"user": _serialize_user(s, user), "email_verification": verification}
 
 
@@ -3668,7 +3650,7 @@ def privacy_page():
 <h2>ما الذي نخزّنه؟</h2>
 <ul>
 <li><strong>حسابك:</strong> اسم المستخدم، وكلمة المرور محفوظة مجزأة
-(hashed) فقط، وبريدك الإلكتروني إن أضفته (لتأكيد الحساب واسترجاع
+(hashed) فقط، وبريدك الإلكتروني إن أضفته (اختياري، لاسترجاع
 كلمة المرور وإشعارات الفصول الجديدة إن فعّلتها).</li>
 <li><strong>مكتبتك وقراءتك:</strong> الأعمال التي تضيفها، وحالتها
 ومفضلتك، وتقدم قراءتك وسجلّها، حتى تكمل من حيث توقفت على أي جهاز.</li>
@@ -3683,7 +3665,7 @@ def privacy_page():
 <ul>
 <li>لا إعلانات ولا متتبّعات إعلانية من طرف ثالث.</li>
 <li>لا نبيع البيانات ولا نشاركها إلا لتشغيل الخدمة (مثل إرسال
-رسائل التأكيد عبر مزوّد بريد).</li>
+رسائل استرجاع كلمة المرور عبر مزوّد بريد).</li>
 </ul>
 <h2>حذف بياناتك</h2>
 <p>يمكنك حذف أعمال من مكتبتك وتعليقاتك وتقييماتك بنفسك. لحذف حسابك

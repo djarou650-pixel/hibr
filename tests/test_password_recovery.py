@@ -48,15 +48,13 @@ class PasswordRecoveryTests(unittest.TestCase):
         self.client.__exit__(None, None, None)
 
     def register_verified(self, username="dix17", password="oldpassword1"):
+        # Verification removed: registering with an email is enough.
         r = self.client.post("/api/auth/register", json={
             "username": username, "password": password,
             "email": f"{username}@gmail.com"})
         self.assertEqual(r.status_code, 200, r.text)
         data = r.json()
-        h = {"Authorization": f"Bearer {data['token']}"}
-        code = data["email_verification"]["dev_code"]
-        ok = self.client.post("/api/auth/verify-email", json={"code": code}, headers=h)
-        self.assertTrue(ok.json()["user"]["email_verified"])
+        self.assertTrue(data["user"]["email_verified"])
         return data
 
     def login(self, identifier, password):
@@ -95,7 +93,7 @@ class PasswordRecoveryTests(unittest.TestCase):
             "identifier": "dix17", "code": code, "new_password": "anotherpass1"})
         self.assertEqual(reuse.status_code, 400)
 
-    def test_forgot_is_generic_and_unverified_gets_no_code(self):
+    def test_forgot_is_generic_and_email_on_file_attempts_reset(self):
         # account without email (legacy) + unknown identifier: same response
         with session_scope() as s:
             s.add(models.User(username="legacy",
@@ -110,32 +108,32 @@ class PasswordRecoveryTests(unittest.TestCase):
             send.assert_not_called()
         self.assertTrue(all(r == responses[0] for r in responses))
         self.assertNotIn("dev_code", responses[0])
-        # unverified email also gets nothing, same generic answer
+        # email on file (no verification anymore): reset is attempted,
+        # same generic answer either way
         self.client.post("/api/auth/register", json={
             "username": "unverified", "password": "oldpassword1",
             "email": "unverified@gmail.com"})
-        with mock.patch.object(mailer, "send_password_reset_code") as send:
+        with mock.patch.object(mailer, "send_password_reset_code",
+                               return_value=(True, None)) as send:
             r = self.client.post("/api/auth/forgot-password",
                                  json={"identifier": "unverified"})
-            send.assert_not_called()
-        self.assertEqual(r.json(), responses[0])
+            send.assert_called_once()
+        self.assertEqual(r.json()["message"], responses[0]["message"])
         # reset attempt for unknown account: generic error
         r = self.client.post("/api/auth/reset-password", json={
             "identifier": "legacy", "code": "123456",
             "new_password": "newpassword1"})
         self.assertEqual(r.status_code, 400)
 
-    def test_reset_code_is_not_a_verification_code(self):
+    def test_reset_code_endpoint_verify_is_dormant(self):
         data = self.register_verified()
         r = self.client.post("/api/auth/forgot-password", json={"identifier": "dix17"})
         code = r.json()["dev_code"]  # dev echo only
         h = {"Authorization": f"Bearer {data['token']}"}
-        # purpose isolation: reset code must not verify email and vice versa
-        with session_scope() as s:
-            user = s.query(models.User).filter_by(username="dix17").one()
-            user.email_verified = False
-        bad = self.client.post("/api/auth/verify-email", json={"code": code}, headers=h)
-        self.assertEqual(bad.status_code, 400)
+        # verify-email no longer gates anything
+        ok = self.client.post("/api/auth/verify-email", json={"code": code}, headers=h)
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertFalse(ok.json()["required"])
 
     def test_owner_env_reset(self):
         with session_scope() as s:

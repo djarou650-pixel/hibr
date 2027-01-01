@@ -62,42 +62,42 @@ class LogoutResendUiTests(unittest.TestCase):
         self.assertIn("profile-logout-btn", js)
         self.assertIn("profile-logout-sm", js)
         self.assertIn("const logout = logoutButton();", js)
-        # Resend entry points: profile (resend-code) + account modal verify view
-        self.assertIn("'/auth/resend-code'", js)
-        self.assertIn("تأكيد البريد / إعادة إرسال الرمز", js)
-        self.assertIn("إعادة إرسال الرمز", js)
+        # Verification UI removed: no resend/verify prompts anywhere
+        self.assertNotIn("'/auth/resend-code'", js)
+        self.assertNotIn("تأكيد البريد / إعادة إرسال الرمز", js)
+        self.assertNotIn("غير مؤكد", js)
+        self.assertIn("البريد الإلكتروني (اختياري)", js)
+        self.assertIn("chapter-search", js)
         # Asset version bumped everywhere
-        self.assertIn("/app.js?v=22", index)
-        self.assertIn("/styles.css?v=22", index)
-        self.assertIn("/app.js?v=22", sw)
-        self.assertIn("CACHE_VERSION = 'v12'", sw)
+        self.assertIn("/app.js?v=23", index)
+        self.assertIn("/styles.css?v=23", index)
+        self.assertIn("/app.js?v=23", sw)
+        self.assertIn("CACHE_VERSION = 'v13'", sw)
 
-    def test_resend_cooldown_and_same_email_no_bypass(self):
-        with mock.patch.object(mailer, "send_verification_code",
-                               return_value=(True, None)) as send:
+    def test_no_verification_and_logout_revokes(self):
+        with mock.patch.object(mailer, "send_verification_code") as send:
             r = self.client.post("/api/auth/register", json={
                 "username": "king2", "password": "password123",
                 "email": "king2@gmail.com"})
-            self.assertEqual(r.status_code, 200, r.text)
-            self.assertFalse(r.json()["user"]["email_verified"])
-            h = {"Authorization": f"Bearer {r.json()['token']}"}
-            # Immediate resend hits cooldown, sends nothing new
-            resend = self.client.post("/api/auth/resend-code", headers=h)
-            self.assertEqual(resend.status_code, 429, resend.text)
-            # Re-submitting same email via /me/email must not bypass cooldown
-            again = self.client.post("/api/me/email",
-                                     json={"email": "king2@gmail.com"}, headers=h)
-            self.assertEqual(again.status_code, 200, again.text)
-            self.assertFalse(again.json()["email_verification"]["sent"])
-            self.assertGreater(
-                again.json()["email_verification"]["cooldown_seconds"], 0)
-            self.assertEqual(send.call_count, 1)
-            # Logout revokes the session
-            self.assertEqual(
-                self.client.post("/api/auth/logout", headers=h).status_code, 200)
-            me = self.client.get("/api/auth/me", headers=h).json()
-            self.assertIsNone(me["user"])
-
+            send.assert_not_called()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["user"]["email_verified"])
+        h = {"Authorization": f"Bearer {r.json()['token']}"}
+        resend = self.client.post("/api/auth/resend-code", headers=h)
+        self.assertEqual(resend.status_code, 200, resend.text)
+        self.assertFalse(resend.json()["required"])
+        # Registering without any email also works and can log in
+        r2 = self.client.post("/api/auth/register", json={
+            "username": "noemail2", "password": "password123"})
+        self.assertEqual(r2.status_code, 200, r2.text)
+        login = self.client.post("/api/auth/login", json={
+            "username": "noemail2", "password": "password123"})
+        self.assertEqual(login.status_code, 200, login.text)
+        # Logout revokes the session
+        self.assertEqual(
+            self.client.post("/api/auth/logout", headers=h).status_code, 200)
+        me = self.client.get("/api/auth/me", headers=h).json()
+        self.assertIsNone(me["user"])
 
 if __name__ == "__main__":
     unittest.main()

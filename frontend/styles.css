@@ -3702,3 +3702,7 @@ img, video, svg { max-width: 100%; }
  background:rgba(179,38,30,.07);box-shadow:3px 3px 0 var(--ink)}
 .profile-logout-sm{border:2px solid rgba(179,38,30,.55);min-height:44px}
 .profile-account-card{margin-top:18px}
+
+/* v23: chapter search/sort tools */
+.chapter-tools{display:flex;gap:8px;align-items:center;margin:10px 0}
+.chapter-tools .chapter-search{flex:1;min-height:44px}

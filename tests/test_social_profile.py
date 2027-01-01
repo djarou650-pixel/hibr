@@ -79,48 +79,37 @@ class SocialProfileTests(unittest.TestCase):
         return {"Authorization": f"Bearer {token}"}
 
     # -- email -------------------------------------------------------------
-    def test_register_requires_valid_unique_email_and_code_verifies(self):
-        self.assertEqual(self.register("noemail", email="").status_code, 400)
+    def test_register_email_optional_unverified_accepted(self):
+        # No email at all: account works.
+        r0 = self.client.post("/api/auth/register", json={
+            "username": "noemail", "password": "password123"})
+        self.assertEqual(r0.status_code, 200, r0.text)
+        self.assertIsNone(r0.json()["user"]["email"])
         self.assertEqual(self.register("bademail", email="not-an-email").status_code, 400)
-        with mock.patch.object(mailer, "send_verification_code",
-                               return_value=(True, None)) as send:
+        with mock.patch.object(mailer, "send_verification_code") as send:
             r = self.register("reader1")
+            send.assert_not_called()  # no verification code is sent
         self.assertEqual(r.status_code, 200, r.text)
         data = r.json()
-        self.assertFalse(data["user"]["email_verified"])
-        self.assertTrue(data["email_verification"]["sent"])
-        code = data["email_verification"]["dev_code"]  # dev echo only
-        self.assertEqual(len(code), 6)
-        send.assert_called_once()
+        self.assertTrue(data["user"]["email_verified"])
+        self.assertFalse(data["email_verification"]["required"])
         self.assertEqual(self.register("other", email="reader1@gmail.com").status_code, 409)
-        h = self.headers(data["token"])
-        # wrong code rejected, attempts counted, code stored hashed only
-        bad = self.client.post("/api/auth/verify-email", json={"code": "000000"}, headers=h)
-        if code == "000000":
-            bad = self.client.post("/api/auth/verify-email", json={"code": "111111"}, headers=h)
-        self.assertEqual(bad.status_code, 400)
-        with session_scope() as s:
-            row = s.query(models.EmailCode).one()
-            self.assertNotEqual(row.code_hash, code)
-            self.assertEqual(row.attempts, 1)
-        ok = self.client.post("/api/auth/verify-email", json={"code": code}, headers=h)
-        self.assertEqual(ok.status_code, 200, ok.text)
-        self.assertTrue(ok.json()["user"]["email_verified"])
-        # login by email works
         login = self.client.post("/api/auth/login", json={
             "username": "reader1@gmail.com", "password": "password123"})
         self.assertEqual(login.status_code, 200, login.text)
 
-    def test_resend_cooldown_and_unconfigured_smtp_still_registers(self):
-        r = self.register("reader2")  # no SMTP env -> not sent, account works
+    def test_resend_and_verify_endpoints_are_dormant_noops(self):
+        r = self.register("reader2")
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertFalse(r.json()["email_verification"]["sent"])
-        self.assertFalse(r.json()["email_verification"]["configured"])
         h = self.headers(r.json()["token"])
         resend = self.client.post("/api/auth/resend-code", headers=h)
-        self.assertEqual(resend.status_code, 429, resend.text)
+        self.assertEqual(resend.status_code, 200, resend.text)
+        self.assertFalse(resend.json()["required"])
+        ok = self.client.post("/api/auth/verify-email", json={"code": "000000"}, headers=h)
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertTrue(ok.json()["user"]["email_verified"])
 
-    def test_legacy_account_without_email_can_add_and_verify(self):
+    def test_legacy_account_without_email_can_add_without_verification(self):
         with session_scope() as s:
             user = models.User(username="legacy", password_hash=auth.hash_password("password123"))
             s.add(user)
@@ -131,9 +120,8 @@ class SocialProfileTests(unittest.TestCase):
         self.assertIsNone(me["email"])
         r = self.client.post("/api/me/email", json={"email": "legacy@gmail.com"}, headers=h)
         self.assertEqual(r.status_code, 200, r.text)
-        code = r.json()["email_verification"]["dev_code"]
-        ok = self.client.post("/api/auth/verify-email", json={"code": code}, headers=h)
-        self.assertTrue(ok.json()["user"]["email_verified"])
+        self.assertTrue(r.json()["user"]["email_verified"])
+        self.assertFalse(r.json()["email_verification"]["required"])
 
     # -- notifications -----------------------------------------------------
     def test_new_chapter_notifications_per_follower_no_dupes_isolated(self):
