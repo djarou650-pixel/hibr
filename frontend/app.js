@@ -6,6 +6,17 @@
 
 const API_BASE = window.HIBR_API_BASE || '';
 const API = API_BASE + '/api';
+const ANIME_X_URL = 'https://www.facebook.com/AnimeX111';
+
+function animeXBanner() {
+  return el('section', { class: 'account-cta animex-banner' },
+    el('div', { class: 'animex-banner-text' },
+      el('h3', {}, 'تابعنا على ANIME X'),
+      el('p', {}, 'أخبار الأنمي والمانغا ونظريات الفصول الجديدة على صفحتنا في فيسبوك.')),
+    el('a', { class: 'btn btn-primary btn-lg btn-animex', href: ANIME_X_URL, target: '_blank',
+      rel: 'noopener', 'aria-label': 'تابع ANIME X على فيسبوك' },
+      icon('facebook'), 'تابع ANIME X'));
+}
 
 /* --------------------------------------------------------------------------
    Tiny DOM helpers
@@ -1387,6 +1398,7 @@ function parseRoute() {
   if (parts[0] === 'rankings') return { name: 'rankings', params };
   if (parts[0] === 'latest') return { name: 'latest', params };
   if (parts[0] === 'history') return { name: 'history', params };
+  if (parts[0] === 'list' && parts[1]) return { name: 'list', token: parts[1], params };
   if (parts[0] === 'genre' && parts[1]) {
     params.set('genre', parts[1]);
     return { name: 'discover', params };
@@ -1441,6 +1453,7 @@ function render() {
   else if (name === 'rankings') renderRankingsView();
   else if (name === 'latest') renderLatestView();
   else if (name === 'history') renderHistoryView();
+  else if (name === 'list') renderPublicListView();
   else if (name === 'manga') renderDetailView();
   else if (name === 'read') renderReaderView();
   else if (name === 'not-found') renderNotFoundView();
@@ -1573,6 +1586,7 @@ function buildProfileView(data) {
       onclick: () => document.getElementById('profile-settings')?.scrollIntoView({ behavior: 'smooth' }) },
       icon('settings'), 'الإعدادات'));
   view.append(levelCard, statsGrid, tabs);
+  view.append(buildChallengeSection(data), buildMyListsSection());
 
   // ---- email + notifications settings ----
   const emailBox = el('section', { class: 'profile-card' },
@@ -1929,6 +1943,7 @@ function renderHomeSections() {
       el('button', { class: 'btn btn-primary', type: 'button', onclick: () => openAuthModal('register') },
         'إنشاء حساب')));
   }
+  wrap.append(animeXBanner());
   const popular = renderHomeSection('الأكثر شعبية', home.popular, { rank: true, link: { href: '#/rankings', label: 'كل التصنيفات' } });
   if (popular) wrap.append(popular);
   const latest = renderHomeSection('أحدث التحديثات', home.latest, { link: { href: '#/latest', label: 'أحدث الفصول' } });
@@ -2611,6 +2626,9 @@ function buildDetailView(d) {
       } catch (err) { toast(err.message, 'error'); }
     } }, d.favorite ? '★ في المفضلة' : '☆ أضف للمفضلة');
   const syncBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => syncNow(syncBtn) }, icon('sync'), 'مزامنة الآن');
+  const listBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button',
+    title: 'أضف هذا العمل إلى قائمة قراءة خاصة بك',
+    onclick: () => openAddToList(d) }, icon('list'), 'أضف إلى قائمة');
   const addBtn = !d.in_library ? el('button', {
     class: 'btn btn-primary btn-lg', type: 'button',
     onclick: async () => {
@@ -2684,7 +2702,7 @@ function buildDetailView(d) {
         el('div', { class: 'detail-actions' },
           addBtn,
           startBtn,
-          statusSelect, favBtn,
+          statusSelect, favBtn, listBtn,
           syncBtn,
           isArabicSource ? null : bulkBtn,
           moreBtn,
@@ -2871,7 +2889,9 @@ function buildAdminReportsSection() {
    Comments (per manga; plain text only, rendered as text nodes)
    -------------------------------------------------------------------------- */
 
-function renderCommentsSection(d) {
+function renderCommentsSection(d, opts = {}) {
+  const chapterId = opts.chapterId || null;
+  const chapterNumber = opts.chapterNumber || null;
   const list = el('div', { class: 'comments-list' },
     el('span', { class: 'setting-help' }, 'جارٍ تحميل التعليقات…'));
   const count = el('span', { class: 'section-count' }, '');
@@ -2887,6 +2907,7 @@ function renderCommentsSection(d) {
       c.user.is_admin ? el('span', { class: 'admin-badge' }, 'مدير الموقع') : null,
       c.user.is_banned ? el('span', { class: 'banned-badge' }, 'محظور') : null,
       el('span', { class: 'level-badge' }, `${c.user.level_icon || ''} ${c.user.level_title || ''}`),
+      c.chapter_number ? el('span', { class: 'chip chip-soft comment-chapter' }, `الفصل ${c.chapter_number}`) : null,
       el('span', { class: 'comment-time' }, fmtDate(c.created_at)));
     const actions = el('div', { class: 'comment-actions' });
     if (state.user && !c.mine) {
@@ -2925,7 +2946,8 @@ function renderCommentsSection(d) {
   const load = async (reset = false) => {
     if (reset) { offset = 0; list.replaceChildren(); }
     try {
-      const data = await api(`/manga/${encodeURIComponent(d.id)}/comments?limit=30&offset=${offset}`);
+      const qs = chapterId ? `&chapter_id=${chapterId}` : '';
+      const data = await api(`/manga/${encodeURIComponent(d.id)}/comments?limit=30&offset=${offset}${qs}`);
       count.textContent = data.total ? `${data.total} تعليق` : '';
       if (reset && !(data.items || []).length) {
         list.append(el('p', { class: 'modal-note' }, 'لا توجد تعليقات بعد. كن أول من يعلّق!'));
@@ -2942,7 +2964,8 @@ function renderCommentsSection(d) {
   let composer;
   if (state.user) {
     const input = el('textarea', { class: 'comment-input', rows: '3', maxlength: '1000',
-      placeholder: 'شارك رأيك في هذه المانغا…', 'aria-label': 'اكتب تعليقًا' });
+      placeholder: chapterId ? `شارك رأيك في الفصل ${chapterNumber || ''}…` : 'شارك رأيك في هذه المانغا…',
+      'aria-label': 'اكتب تعليقًا' });
     const post = el('button', { class: 'btn btn-primary btn-sm', type: 'button' }, 'نشر التعليق');
     post.addEventListener('click', async () => {
       const text = input.value.trim();
@@ -2950,7 +2973,7 @@ function renderCommentsSection(d) {
       post.disabled = true;
       try {
         await api(`/manga/${encodeURIComponent(d.id)}/comments`,
-          { method: 'POST', body: { body: text } });
+          { method: 'POST', body: { body: text, chapter_id: chapterId } });
         input.value = '';
         toast('نُشر تعليقك ✓', 'success');
         load(true);
@@ -2968,7 +2991,8 @@ function renderCommentsSection(d) {
 
   const section = el('section', { class: 'comments-section' },
     el('div', { class: 'section-head' },
-      el('h2', { class: 'section-title' }, 'التعليقات', count)),
+      el('h2', { class: 'section-title' },
+        chapterId ? `تعليقات الفصل ${chapterNumber || ''}` : 'التعليقات', count)),
     composer, list, moreBtn);
   lazyWhenVisible(section, () => load(true));
   return section;
@@ -3387,6 +3411,9 @@ async function renderReaderView() {
       ? storageGet('hibr.fit')
       : (localStorage.getItem('hibr.zoom') === 'width' ? 'width' : 'page'),
     brightness: Math.max(40, Math.min(130, Number(storageGet('hibr.brightness', '100')) || 100)),
+    night: storageGet('hibr.night') === '1',
+    pageSize: ['small', 'medium', 'large', 'full'].includes(storageGet('hibr.pageSize'))
+      ? storageGet('hibr.pageSize') : 'medium',
     settingsOpen: false,
     spread: localStorage.getItem('hibr.spread') === '1',
     dir: localStorage.getItem('hibr.dir') === 'ltr' ? 'ltr' : 'rtl',
@@ -3445,6 +3472,9 @@ function openReaderDom(reader) {
   const downloadBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'حفظ صفحات الفصل على الجهاز للقراءة دون اتصال', onclick: () => downloadChapterOffline(reader) }, icon('download'), el('span', {}, 'حفظ'));
   const editorBtn = el('button', { class: 'reader-btn wide hidden', type: 'button', title: 'تعديل نصوص الفقاعات في هذه الصفحة وإعادة رسمها', onclick: () => openBubbleEditor(reader) }, icon('edit'), el('span', {}, 'تعديل النص'));
   const settingsBtn = el('button', { class: 'reader-btn wide', type: 'button', title: 'إعدادات القراءة: الملاءمة والسطوع والاتجاه', 'aria-label': 'إعدادات القراءة', 'aria-expanded': 'false', onclick: () => toggleReaderSettings(reader) }, icon('settings'), el('span', {}, 'إعدادات'));
+  const chapterCommentsBtn = el('button', { class: 'reader-btn wide', type: 'button',
+    title: 'تعليقات هذا الفصل', 'aria-label': 'تعليقات هذا الفصل',
+    onclick: () => openChapterComments(reader) }, icon('comment'), el('span', {}, 'تعليقات الفصل'));
 
   const top = el('div', { class: 'reader-top' },
     el('a', { class: 'reader-btn', href: manga.id ? `#/manga/${encodeURIComponent(manga.id)}` : '#/', 'aria-label': 'العودة إلى صفحة المانغا', title: 'العودة' }, icon('arrow-right')),
@@ -3452,7 +3482,7 @@ function openReaderDom(reader) {
       el('strong', {}, `الفصل ${ch.number}${ch.title ? ` — ${ch.title}` : ''}`),
       el('span', {}, `${displayTitle(manga)}${manga.position ? ` · الفصل ${manga.position} من ${manga.chapters_total}` : ''}`)
     ),
-    el('div', { class: 'reader-tools' }, modePagesBtn, modeScrollBtn, zoomBtn, spreadBtn, dirBtn, origBtn, downloadBtn, editorBtn, settingsBtn, translateBtn)
+    el('div', { class: 'reader-tools' }, modePagesBtn, modeScrollBtn, zoomBtn, spreadBtn, dirBtn, origBtn, downloadBtn, editorBtn, chapterCommentsBtn, settingsBtn, translateBtn)
   );
 
   // ---- main stage ----
@@ -5793,6 +5823,254 @@ function buildSimilarSection(d) {
 }
 
 /* --------------------------------------------------------------------------
+   Weekly challenge + achievement badges (profile)
+   -------------------------------------------------------------------------- */
+
+function buildChallengeSection(data) {
+  const ch = data.challenge || {};
+  const badges = Array.isArray(data.badges) ? data.badges : [];
+  const earned = badges.filter((b) => b.earned).length;
+  const section = el('section', { class: 'profile-card challenge-card' },
+    el('h3', { class: 'profile-card-title' }, icon('flame'), 'تحدي الأسبوع'),
+    el('p', { class: 'modal-note' }, ch.completed
+      ? `أكملت تحدي هذا الأسبوع: ${ch.done} من ${ch.goal} فصول 🎯`
+      : `اقرأ ${ch.goal || 10} فصول هذا الأسبوع — أنجزت ${ch.done || 0} وباقي ${ch.remaining ?? ''}.`),
+    progressBar(ch.progress_pct || 0),
+    el('h4', { class: 'profile-card-title badges-title' }, icon('trophy'),
+      `شارات الإنجاز (${earned} من ${badges.length})`),
+    el('div', { class: 'badges-grid' }, badges.map((b) =>
+      el('div', { class: 'badge-card' + (b.earned ? ' earned' : ' locked'),
+        title: b.description || '' },
+        el('span', { class: 'badge-icon', 'aria-hidden': 'true' }, b.icon || '🏅'),
+        el('b', {}, b.title),
+        el('span', { class: 'modal-note' }, b.description || ''),
+        el('span', { class: 'badge-state' }, b.earned ? 'محققة ✓' : 'لم تتحقق بعد')))));
+  return section;
+}
+
+/* --------------------------------------------------------------------------
+   Custom reading lists: mine (profile), add-to-list (detail), public view
+   -------------------------------------------------------------------------- */
+
+function listShareUrl(lst) {
+  return `${location.origin}${location.pathname}#/list/${lst.share_token}`;
+}
+
+async function copyText(text, okMsg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(okMsg || 'نُسخ الرابط ✓', 'success');
+  } catch {
+    window.prompt('انسخ الرابط:', text);
+  }
+}
+
+function buildMyListsSection() {
+  const box = el('div', { class: 'my-lists' },
+    el('span', { class: 'setting-help' }, 'جارٍ تحميل قوائمك…'));
+  const section = el('section', { class: 'profile-card my-lists-section' },
+    el('h3', { class: 'profile-card-title' }, icon('list'), 'قوائم قراءتي'),
+    el('p', { class: 'modal-note' },
+      'أنشئ قوائمك الخاصة وشارك رابطها مع أصدقائك. القائمة العامة يراها كل من معه الرابط.'),
+    box);
+
+  const titleInput = el('input', { class: 'auth-input', type: 'text', maxlength: '80',
+    placeholder: 'اسم قائمة جديدة… مثال: أفضل ما قرأت', 'aria-label': 'اسم القائمة الجديدة' });
+  const createBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button' },
+    icon('plus'), 'إنشاء قائمة');
+  createBtn.addEventListener('click', async () => {
+    const title = titleInput.value.trim();
+    if (!title) { titleInput.focus(); return; }
+    createBtn.disabled = true;
+    try {
+      await api('/me/lists', { method: 'POST', body: { title, is_public: true } });
+      titleInput.value = '';
+      toast('أُنشئت القائمة ✓ أضف أعمالًا من صفحة أي مانغا.', 'success');
+      load();
+    } catch (e) { toast(e.message, 'error'); }
+    createBtn.disabled = false;
+  });
+  section.append(el('div', { class: 'profile-inline list-create' }, titleInput, createBtn));
+
+  const listNode = (lst) => {
+    const shareBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button',
+      onclick: () => copyText(listShareUrl(lst), 'نُسخ رابط مشاركة القائمة ✓') },
+      icon('share'), 'نسخ رابط المشاركة');
+    const viewLink = el('a', { class: 'btn btn-ghost btn-sm',
+      href: `#/list/${lst.share_token}` }, 'عرض القائمة');
+    const publicToggle = el('input', { type: 'checkbox', checked: Boolean(lst.is_public),
+      'aria-label': 'قائمة عامة' });
+    publicToggle.addEventListener('change', async () => {
+      try {
+        await api(`/me/lists/${lst.id}`,
+          { method: 'PATCH', body: { is_public: publicToggle.checked } });
+        toast(publicToggle.checked
+          ? 'القائمة عامة الآن: كل من معه الرابط يراها.'
+          : 'القائمة خاصة الآن: أنت فقط تراها.', 'success');
+      } catch (e) { publicToggle.checked = !publicToggle.checked; toast(e.message, 'error'); }
+    });
+    const delBtn = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button',
+      onclick: async () => {
+        if (!window.confirm(`حذف قائمة «${lst.title}» نهائيًا؟`)) return;
+        try { await api(`/me/lists/${lst.id}`, { method: 'DELETE' }); load(); }
+        catch (e) { toast(e.message, 'error'); }
+      } }, icon('trash'), 'حذف');
+    const items = (lst.items || []).map((item) =>
+      el('div', { class: 'my-list-item' },
+        el('button', { class: 'my-list-item-title', type: 'button',
+          onclick: () => openManga(item.id) }, displayTitle(item)),
+        el('button', { class: 'btn btn-ghost btn-sm', type: 'button',
+          'aria-label': `إزالة ${displayTitle(item)} من القائمة`,
+          onclick: async () => {
+            try {
+              await api(`/me/lists/${lst.id}/items/${encodeURIComponent(item.id)}`,
+                { method: 'DELETE' });
+              load();
+            } catch (e) { toast(e.message, 'error'); }
+          } }, icon('x'))));
+    return el('article', { class: 'my-list profile-card' },
+      el('div', { class: 'my-list-head' },
+        el('b', {}, lst.title),
+        el('span', { class: 'section-count' }, `${lst.items_count || 0} عملًا`),
+        el('label', { class: 'switch profile-switch' }, publicToggle,
+          el('span', { class: 'switch-track' }), el('span', {}, 'عامة'))),
+      lst.description ? el('p', { class: 'modal-note' }, lst.description) : null,
+      items.length ? el('div', { class: 'my-list-items' }, items)
+        : el('p', { class: 'modal-note' }, 'فارغة بعد — افتح صفحة أي مانغا واضغط «أضف إلى قائمة».'),
+      el('div', { class: 'my-list-actions' }, shareBtn, viewLink, delBtn));
+  };
+
+  const load = async () => {
+    try {
+      const data = await api('/me/lists');
+      const lists = data.items || [];
+      box.replaceChildren(...(lists.length
+        ? lists.map(listNode)
+        : [el('p', { class: 'modal-note' }, 'لا قوائم بعد. أنشئ أول قائمة لك بالأعلى.')]));
+    } catch (e) {
+      box.replaceChildren(el('span', { class: 'setting-help' }, e.message));
+    }
+  };
+  lazyWhenVisible(section, load);
+  return section;
+}
+
+function openAddToList(d) {
+  if (!requireLogin('سجّل الدخول لإنشاء قوائم قراءة خاصة بك.')) return;
+  const body = el('div', { class: 'add-to-list' },
+    el('span', { class: 'setting-help' }, 'جارٍ تحميل قوائمك…'));
+  const modal = el('div', { class: 'modal', role: 'dialog', 'aria-modal': 'true' },
+    modalHeader('أضف إلى قائمة', displayTitle(d)),
+    el('div', { class: 'modal-body' }, body));
+  mountModal(modal);
+
+  const addTo = async (lst, btn) => {
+    btn.disabled = true;
+    try {
+      await api(`/me/lists/${lst.id}/items`,
+        { method: 'POST', body: { manga_id: d.id } });
+      toast(`أُضيف العمل إلى «${lst.title}» ✓`, 'success');
+      closeModal();
+    } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
+  };
+
+  const load = async () => {
+    try {
+      const data = await api('/me/lists');
+      const lists = data.items || [];
+      const titleInput = el('input', { class: 'auth-input', type: 'text',
+        maxlength: '80', placeholder: 'أو أنشئ قائمة جديدة…',
+        'aria-label': 'اسم قائمة جديدة' });
+      const createBtn = el('button', { class: 'btn btn-primary btn-sm', type: 'button' },
+        icon('plus'), 'إنشاء وإضافة');
+      createBtn.addEventListener('click', async () => {
+        const title = titleInput.value.trim();
+        if (!title) { titleInput.focus(); return; }
+        createBtn.disabled = true;
+        try {
+          const lst = await api('/me/lists',
+            { method: 'POST', body: { title, is_public: true } });
+          await addTo(lst, createBtn);
+        } catch (e) { toast(e.message, 'error'); createBtn.disabled = false; }
+      });
+      body.replaceChildren(
+        ...(lists.length ? lists.map((lst) => {
+          const has = (lst.items || []).some((i) => String(i.id) === String(d.id));
+          const btn = el('button', { class: 'btn btn-ghost add-to-list-row',
+            type: 'button', disabled: has,
+            onclick: () => addTo(lst, btn) },
+            icon('list'), el('span', {}, lst.title),
+            el('span', { class: 'section-count' },
+              has ? 'موجود فيها ✓' : `${lst.items_count || 0} عملًا`));
+          return btn;
+        }) : [el('p', { class: 'modal-note' }, 'لا قوائم بعد. أنشئ أول قائمة:')]),
+        el('div', { class: 'profile-inline list-create' }, titleInput, createBtn));
+    } catch (e) {
+      body.replaceChildren(el('span', { class: 'setting-help' }, e.message));
+    }
+  };
+  load();
+}
+
+async function renderPublicListView() {
+  const token = state.route.token;
+  document.title = 'قائمة قراءة — حِبْر';
+  const app = document.getElementById('app');
+  app.replaceChildren(el('div', { class: 'view' }, skeletonRows(4)));
+  let lst;
+  try {
+    lst = await api(`/lists/${encodeURIComponent(token)}`);
+  } catch (e) {
+    if (state.route.name !== 'list') return;
+    app.replaceChildren(el('div', { class: 'view' },
+      emptyState('القائمة غير موجودة',
+        'ربما حُذفت القائمة أو جعلها صاحبها خاصة.',
+        el('a', { class: 'btn btn-primary btn-sm', href: '#/' }, 'العودة إلى الرئيسية'))));
+    return;
+  }
+  if (state.route.name !== 'list' || state.route.token !== token) return;
+  document.title = `${lst.title} — قائمة قراءة — حِبْر`;
+  const items = lst.items || [];
+  const shareBtn = el('button', { class: 'btn btn-ghost btn-sm', type: 'button',
+    onclick: () => copyText(listShareUrl(lst), 'نُسخ رابط القائمة ✓') },
+    icon('share'), 'نسخ رابط القائمة');
+  const view = el('div', { class: 'view public-list-view' },
+    el('div', { class: 'detail-top' },
+      el('a', { class: 'btn btn-ghost btn-sm', href: '#/' }, icon('arrow-right'), 'الرئيسية')),
+    el('section', { class: 'profile-card public-list-head' },
+      el('h1', { class: 'profile-card-title' }, icon('list'), lst.title),
+      el('p', { class: 'modal-note' },
+        `قائمة من ${lst.owner ? lst.owner.username : 'قارئ'} · ${lst.items_count || items.length} عملًا`
+        + (lst.is_public ? '' : ' · خاصة (أنت صاحبها)')),
+      lst.description ? el('p', {}, lst.description) : null,
+      el('div', { class: 'my-list-actions' }, shareBtn,
+        lst.is_owner
+          ? el('a', { class: 'btn btn-ghost btn-sm', href: '#/profile' }, 'إدارة قوائمي')
+          : null)),
+    items.length
+      ? el('div', { class: 'manga-grid' }, items.map((item) => mangaCardGeneric(item)))
+      : emptyState('قائمة فارغة', 'لم يضف صاحبها أعمالًا بعد.'),
+    animeXBanner());
+  app.replaceChildren(view);
+}
+
+/* Chapter comments inside the reader (same moderation as manga comments). */
+function openChapterComments(reader) {
+  const ch = reader.ch || {};
+  const manga = ch.manga || {};
+  if (!manga.id) { toast('تعليقات الفصل غير متاحة لهذا العمل.', 'info'); return; }
+  const section = renderCommentsSection(
+    { id: manga.id }, { chapterId: ch.id, chapterNumber: ch.number });
+  const modal = el('div', { class: 'modal modal-wide chapter-comments-modal', role: 'dialog',
+    'aria-modal': 'true' },
+    modalHeader(`تعليقات الفصل ${ch.number}`,
+      `${displayTitle(manga)} — ناقش هذا الفصل مع القرّاء`),
+    el('div', { class: 'modal-body' }, section));
+  mountModal(modal);
+}
+
+
+/* --------------------------------------------------------------------------
    Admin stats (profile, admins only) — GET /api/admin/stats
    -------------------------------------------------------------------------- */
 
@@ -5810,6 +6088,10 @@ const ADMIN_STAT_LABELS = {
   reports_pending: 'بلاغات معلّقة', users_banned: 'مستخدمون محظورون',
   users_email_verified: 'لديهم بريد', library_entries: 'عناصر المكتبات',
   views_today: 'مشاهدات اليوم', views_week: 'مشاهدات الأسبوع',
+  readers: 'القرّاء', active_readers_week: 'قرّاء نشطون هذا الأسبوع',
+  chapters_read_total: 'فصول مقروءة إجمالًا',
+  chapters_read_week: 'فصول مقروءة هذا الأسبوع',
+  reading_lists: 'قوائم القراءة', chapter_comments: 'تعليقات الفصول',
   rating_average: 'متوسط التقييم',
   notifications: 'الإشعارات', notifications_count: 'الإشعارات',
   new_users_today: 'مستخدمون جدد اليوم', new_chapters_today: 'فصول جديدة اليوم',
@@ -5848,6 +6130,27 @@ function buildAdminStatsSection() {
       return;
     }
     grid.replaceChildren(...cards);
+    const rankList = (title, rows, labelOf, scoreOf, onOpen) => {
+      if (!rows.length) return;
+      section.append(el('h4', { class: 'profile-card-title' }, title),
+        el('ol', { class: 'rank-list' }, rows.map((m, i) =>
+          el('li', { class: 'rank-item', onclick: () => onOpen(m),
+            role: 'link', tabindex: '0',
+            'aria-label': `المرتبة ${i + 1}: ${labelOf(m)}` },
+            el('span', { class: 'rank-num', 'aria-hidden': 'true' }, String(i + 1)),
+            el('div', { class: 'rank-info' },
+              el('div', { class: 'rank-title' }, labelOf(m))),
+            el('span', { class: 'rank-score' }, scoreOf(m))))));
+    };
+    rankList('أكثر الأعمال قراءة',
+      Array.isArray(src.most_read_works) ? src.most_read_works : [],
+      (m) => m.title_ar || m.title || 'بدون عنوان',
+      (m) => `${fmtCompact(m.reads)} قراءة`, (m) => openManga(m.id));
+    rankList('أكثر الفصول قراءة',
+      Array.isArray(src.most_read_chapters) ? src.most_read_chapters : [],
+      (m) => `${m.title_ar || m.title || 'عمل'} — الفصل ${m.number}`,
+      (m) => `${fmtCompact(m.reads)} قراءة`,
+      (m) => { location.hash = `#/read/${m.chapter_id}`; });
     const top = Array.isArray(src.top_manga) ? src.top_manga : [];
     if (top.length) {
       section.append(el('h4', { class: 'profile-card-title' }, 'الأكثر مشاهدة'),
@@ -5895,7 +6198,14 @@ function applyReaderFit(reader) {
     }
   });
   const brightness = Math.max(40, Math.min(130, Number(reader.brightness) || 100));
-  stage.style.filter = brightness === 100 ? '' : `brightness(${brightness}%)`;
+  const filters = [];
+  if (brightness !== 100) filters.push(`brightness(${brightness}%)`);
+  if (reader.night) filters.push('sepia(0.38) saturate(0.82) brightness(0.92)');
+  stage.style.filter = filters.join(' ');
+  stage.classList.toggle('reader-night', Boolean(reader.night));
+  const widths = { small: '640px', medium: '860px', large: '1080px', full: '100%' };
+  stage.style.setProperty('--reader-page-w', widths[reader.pageSize] || widths.medium);
+  stage.dataset.pageSize = reader.pageSize || 'medium';
 }
 
 function setReaderFit(reader, fit) {
@@ -5978,6 +6288,24 @@ function buildReaderSettingsPanel(reader) {
       el('div', { class: 'settings-group' },
         el('div', { class: 'setting-label' }, 'السطوع'),
         el('div', { class: 'inline-row' }, brightness, brightnessValue)),
+      chipGroup('الوضع الليلي المريح', [
+        ['on', 'تشغيل'],
+        ['off', 'إيقاف'],
+      ], reader.night ? 'on' : 'off', (v) => {
+        reader.night = v === 'on';
+        storageSet('hibr.night', reader.night ? '1' : '0');
+        applyReaderFit(reader);
+      }),
+      chipGroup('حجم الصفحة', [
+        ['small', 'صغير'],
+        ['medium', 'متوسط'],
+        ['large', 'كبير'],
+        ['full', 'كامل العرض'],
+      ], reader.pageSize || 'medium', (v) => {
+        reader.pageSize = v;
+        storageSet('hibr.pageSize', v);
+        applyReaderFit(reader);
+      }),
       chipGroup('وضع القراءة', [
         ['paged', 'صفحة واحدة'],
         ['webtoon', 'تمرير عمودي'],
@@ -6082,6 +6410,7 @@ function initChrome() {
     [`${base}/privacy`, 'سياسة الخصوصية'],
     [`${base}/dmca`, 'حقوق النشر (DMCA)'],
     [`${base}/contact`, 'تواصل معنا'],
+    [ANIME_X_URL, 'تابع ANIME X على فيسبوك'],
   ];
   let footer = document.querySelector('.footer');
   if (!footer) {

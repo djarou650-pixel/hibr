@@ -833,6 +833,22 @@ class CommentBody(BaseModel):
     chapter_id: Optional[int] = None
 
 
+class ReadingListBody(BaseModel):
+    title: str = ""
+    description: Optional[str] = None
+    is_public: bool = True
+
+
+class ReadingListPatchBody(BaseModel):
+    title: Optional[str] = None
+    description: Optional[str] = None
+    is_public: Optional[bool] = None
+
+
+class ReadingListItemBody(BaseModel):
+    manga_id: str = ""
+
+
 class RatingBody(BaseModel):
     score: Optional[int] = None
     rating: Optional[int] = None  # alias accepted for convenience
@@ -2282,6 +2298,49 @@ def admin_stats(request: Request) -> dict:
                 top_manga.append({"id": mid, "title": manga.title,
                                   "title_ar": manga.title_ar,
                                   "views": int(views or 0)})
+        # Readers + most-read works/chapters from per-account progress.
+        week_start_dt = datetime.combine(week_ago, datetime.min.time())
+        readers = int(s.scalar(
+            select(func.count(func.distinct(models.UserProgress.user_id)))
+            .where(models.UserProgress.read == True)) or 0)  # noqa: E712
+        active_readers_week = int(s.scalar(
+            select(func.count(func.distinct(models.UserProgress.user_id)))
+            .where(models.UserProgress.last_read_at >= week_start_dt)) or 0)
+        chapters_read_total = count(
+            models.UserProgress, models.UserProgress.read == True)  # noqa: E712
+        chapters_read_week = int(s.scalar(
+            select(func.count()).select_from(models.UserProgress).where(
+                models.UserProgress.read == True,  # noqa: E712
+                models.UserProgress.last_read_at >= week_start_dt)) or 0)
+        most_read_works = []
+        for mid, reads in s.execute(
+                select(models.UserProgress.manga_id,
+                       func.count().label("reads"))
+                .where(models.UserProgress.read == True)  # noqa: E712
+                .group_by(models.UserProgress.manga_id)
+                .order_by(func.count().desc()).limit(5)):
+            manga = s.get(models.Manga, mid)
+            if manga is not None:
+                most_read_works.append({
+                    "id": mid, "title": manga.title,
+                    "title_ar": manga.title_ar, "reads": int(reads or 0)})
+        most_read_chapters = []
+        for cid, reads in s.execute(
+                select(models.UserProgress.chapter_id,
+                       func.count().label("reads"))
+                .where(models.UserProgress.read == True)  # noqa: E712
+                .group_by(models.UserProgress.chapter_id)
+                .order_by(func.count().desc()).limit(5)):
+            chapter = s.get(models.Chapter, cid)
+            if chapter is None:
+                continue
+            manga = s.get(models.Manga, chapter.manga_id)
+            most_read_chapters.append({
+                "chapter_id": cid, "manga_id": chapter.manga_id,
+                "number": chapter.number,
+                "title": manga.title if manga else None,
+                "title_ar": manga.title_ar if manga else None,
+                "reads": int(reads or 0)})
         return {
             "users": count(models.User),
             "users_banned": count(models.User, models.User.is_banned == True),  # noqa: E712
@@ -2307,6 +2366,15 @@ def admin_stats(request: Request) -> dict:
             "views_today": views_today,
             "views_week": views_week,
             "top_manga": top_manga,
+            "readers": readers,
+            "active_readers_week": active_readers_week,
+            "chapters_read_total": chapters_read_total,
+            "chapters_read_week": chapters_read_week,
+            "most_read_works": most_read_works,
+            "most_read_chapters": most_read_chapters,
+            "reading_lists": count(models.ReadingList),
+            "chapter_comments": count(
+                models.Comment, models.Comment.chapter_id.isnot(None)),
         }
 
 
@@ -3125,10 +3193,67 @@ def _user_stats(session, user_id: int) -> dict:
     }
 
 
+WEEKLY_CHALLENGE_GOAL = 10  # chapters read within the current week
+
+
+def _weekly_challenge(session, user_id: int) -> dict:
+    """Chapters finished this week (Mon-Sun, UTC) vs the weekly goal."""
+    today = _today_utc()
+    week_start = today - timedelta(days=today.weekday())
+    start_dt = datetime.combine(week_start, datetime.min.time())
+    done = int(session.scalar(
+        select(func.count()).select_from(models.UserProgress).where(
+            models.UserProgress.user_id == user_id,
+            models.UserProgress.read == True,  # noqa: E712
+            models.UserProgress.last_read_at >= start_dt)) or 0)
+    return {
+        "goal": WEEKLY_CHALLENGE_GOAL,
+        "done": done,
+        "remaining": max(0, WEEKLY_CHALLENGE_GOAL - done),
+        "completed": done >= WEEKLY_CHALLENGE_GOAL,
+        "progress_pct": min(100, round(100 * done / WEEKLY_CHALLENGE_GOAL)),
+        "week_start": week_start.isoformat(),
+        "week_end": (week_start + timedelta(days=6)).isoformat(),
+    }
+
+
+def _achievement_badges(stats: dict, challenge: dict) -> list[dict]:
+    """Earned/locked badges computed from existing stats (no extra table)."""
+    def badge(bid, icon, title, desc, earned):
+        return {"id": bid, "icon": icon, "title": title,
+                "description": desc, "earned": bool(earned)}
+    read = stats.get("chapters_read", 0)
+    return [
+        badge("first_chapter", "🌱", "أول فصل", "أنهيت أول فصل لك", read >= 1),
+        badge("read_10", "📖", "قارئ ناشئ", "أنهيت 10 فصول", read >= 10),
+        badge("read_50", "🔥", "شغوف", "أنهيت 50 فصلًا", read >= 50),
+        badge("read_100", "⚔️", "مئة فصل", "أنهيت 100 فصل", read >= 100),
+        badge("read_500", "💎", "عاشق المانغا", "أنهيت 500 فصل", read >= 500),
+        badge("library_5", "📚", "مكتبة صغيرة", "5 أعمال في مكتبتك",
+              stats.get("library_count", 0) >= 5),
+        badge("library_20", "🏛️", "مكتبة كبيرة", "20 عملًا في مكتبتك",
+              stats.get("library_count", 0) >= 20),
+        badge("favorites_5", "★", "ذوق رفيع", "5 أعمال في المفضلة",
+              stats.get("favorites_count", 0) >= 5),
+        badge("completed_1", "🏆", "أنهيت عملًا", "أكملت عملًا واحدًا",
+              stats.get("completed_count", 0) >= 1),
+        badge("comment_1", "💬", "أول تعليق", "كتبت أول تعليق",
+              stats.get("comments_count", 0) >= 1),
+        badge("comment_10", "🗣️", "صوت المجتمع", "كتبت 10 تعليقات",
+              stats.get("comments_count", 0) >= 10),
+        badge("weekly_challenge", "🎯", "بطل الأسبوع",
+              f"أكملت تحدي الأسبوع ({WEEKLY_CHALLENGE_GOAL} فصول)",
+              challenge.get("completed")),
+    ]
+
+
 def _profile_payload(session, user: models.User) -> dict:
     stats = _user_stats(session, user.id)
+    challenge = _weekly_challenge(session, user.id)
     return {"user": _serialize_user(session, user), "stats": stats,
-            "level": auth.reading_level(stats["chapters_read"])}
+            "level": auth.reading_level(stats["chapters_read"]),
+            "challenge": challenge,
+            "badges": _achievement_badges(stats, challenge)}
 
 
 @app.get("/api/me/profile")
@@ -3237,7 +3362,200 @@ def get_avatar(user_id: int, request: Request):
 
 
 # ---------------------------------------------------------------------------
-# Comments
+# Custom reading lists (shareable by token link)
+# ---------------------------------------------------------------------------
+
+_LIST_TITLE_MAX = 80
+_LIST_DESC_MAX = 500
+_LISTS_PER_USER_MAX = 50
+_LIST_ITEMS_MAX = 500
+
+
+def _list_card(manga: models.Manga) -> dict:
+    """Light manga card for list views (source name never exposed)."""
+    brief = _serialize_manga_brief(manga)
+    brief.pop("source", None)
+    return brief
+
+
+def _serialize_list(session, lst: models.ReadingList,
+                    with_items: bool = True) -> dict:
+    owner = session.get(models.User, lst.user_id)
+    data = {
+        "id": lst.id,
+        "title": lst.title,
+        "description": lst.description or "",
+        "is_public": bool(lst.is_public),
+        "share_token": lst.share_token,
+        "share_path": f"#/list/{lst.share_token}",
+        "owner": {"id": owner.id if owner else None,
+                  "username": owner.username if owner else "قارئ",
+                  "avatar_url": _avatar_url(owner) if owner else None},
+        "created_at": _iso(lst.created_at),
+        "updated_at": _iso(lst.updated_at),
+    }
+    rows = list(session.scalars(
+        select(models.ReadingListItem)
+        .where(models.ReadingListItem.list_id == lst.id)
+        .order_by(models.ReadingListItem.id)))
+    data["items_count"] = len(rows)
+    if with_items:
+        items = []
+        for row in rows:
+            manga = session.get(models.Manga, row.manga_id)
+            if manga is not None:
+                items.append(_list_card(manga))
+        data["items"] = items
+    return data
+
+
+def _own_list(session, user: models.User, list_id: int) -> models.ReadingList:
+    lst = session.get(models.ReadingList, list_id)
+    if lst is None or lst.user_id != user.id:
+        raise HTTPException(status_code=404, detail="القائمة غير موجودة")
+    return lst
+
+
+def _clean_list_title(raw: str | None) -> str:
+    title = (raw or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="اكتب اسمًا للقائمة")
+    if len(title) > _LIST_TITLE_MAX:
+        raise HTTPException(status_code=400,
+                            detail=f"اسم القائمة أطول من {_LIST_TITLE_MAX} حرفًا")
+    return title
+
+
+def _clean_list_desc(raw: str | None) -> str | None:
+    desc = (raw or "").strip() or None
+    if desc and len(desc) > _LIST_DESC_MAX:
+        raise HTTPException(status_code=400,
+                            detail=f"وصف القائمة أطول من {_LIST_DESC_MAX} حرف")
+    return desc
+
+
+@app.get("/api/me/lists")
+def my_lists(request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        rows = list(s.scalars(
+            select(models.ReadingList)
+            .where(models.ReadingList.user_id == user.id)
+            .order_by(models.ReadingList.id.desc())))
+        return {"items": [_serialize_list(s, lst) for lst in rows]}
+
+
+@app.post("/api/me/lists")
+def create_list(body: ReadingListBody, request: Request) -> dict:
+    import secrets as _secrets
+    title = _clean_list_title(body.title)
+    desc = _clean_list_desc(body.description)
+    with session_scope() as s:
+        user = _require_user(s, request)
+        if user.is_banned:
+            raise HTTPException(status_code=403, detail=auth.BANNED_MESSAGE)
+        total = s.scalar(select(func.count()).select_from(models.ReadingList)
+                         .where(models.ReadingList.user_id == user.id)) or 0
+        if total >= _LISTS_PER_USER_MAX:
+            raise HTTPException(status_code=400,
+                                detail=f"الحد الأقصى {_LISTS_PER_USER_MAX} قائمة")
+        lst = models.ReadingList(
+            user_id=user.id, title=title, description=desc,
+            is_public=bool(body.is_public),
+            share_token=_secrets.token_urlsafe(18))
+        s.add(lst)
+        s.flush()
+        return _serialize_list(s, lst)
+
+
+@app.patch("/api/me/lists/{list_id}")
+def patch_list(list_id: int, body: ReadingListPatchBody,
+               request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        lst = _own_list(s, user, list_id)
+        if body.title is not None:
+            lst.title = _clean_list_title(body.title)
+        if body.description is not None:
+            lst.description = _clean_list_desc(body.description)
+        if body.is_public is not None:
+            lst.is_public = bool(body.is_public)
+        lst.updated_at = models.utcnow()
+        s.flush()
+        return _serialize_list(s, lst)
+
+
+@app.delete("/api/me/lists/{list_id}")
+def delete_list(list_id: int, request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        lst = _own_list(s, user, list_id)
+        s.execute(models.ReadingListItem.__table__.delete().where(
+            models.ReadingListItem.list_id == lst.id))
+        s.delete(lst)
+    return {"ok": True}
+
+
+@app.post("/api/me/lists/{list_id}/items")
+def add_list_item(list_id: int, body: ReadingListItemBody,
+                  request: Request) -> dict:
+    manga_id = (body.manga_id or "").strip()
+    with session_scope() as s:
+        user = _require_user(s, request)
+        lst = _own_list(s, user, list_id)
+        if s.get(models.Manga, manga_id) is None:
+            raise HTTPException(status_code=404, detail="المانغا غير موجودة")
+        existing = s.scalar(select(models.ReadingListItem).where(
+            models.ReadingListItem.list_id == lst.id,
+            models.ReadingListItem.manga_id == manga_id))
+        if existing is None:
+            total = s.scalar(
+                select(func.count()).select_from(models.ReadingListItem)
+                .where(models.ReadingListItem.list_id == lst.id)) or 0
+            if total >= _LIST_ITEMS_MAX:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"القائمة ممتلئة (الحد {_LIST_ITEMS_MAX} عملًا)")
+            s.add(models.ReadingListItem(list_id=lst.id, manga_id=manga_id))
+            lst.updated_at = models.utcnow()
+            s.flush()
+        return _serialize_list(s, lst)
+
+
+@app.delete("/api/me/lists/{list_id}/items/{manga_id}")
+def remove_list_item(list_id: int, manga_id: str, request: Request) -> dict:
+    with session_scope() as s:
+        user = _require_user(s, request)
+        lst = _own_list(s, user, list_id)
+        row = s.scalar(select(models.ReadingListItem).where(
+            models.ReadingListItem.list_id == lst.id,
+            models.ReadingListItem.manga_id == manga_id))
+        if row is not None:
+            s.delete(row)
+            lst.updated_at = models.utcnow()
+            s.flush()
+        return _serialize_list(s, lst)
+
+
+@app.get("/api/lists/{share_token}")
+def public_list(share_token: str, request: Request) -> dict:
+    """Shared list view: public lists for anyone, private only for owner."""
+    with session_scope() as s:
+        lst = s.scalar(select(models.ReadingList).where(
+            models.ReadingList.share_token == share_token))
+        if lst is None:
+            raise HTTPException(status_code=404, detail="القائمة غير موجودة")
+        viewer = _current_user(s, request)
+        is_owner = bool(viewer and viewer.id == lst.user_id)
+        if not lst.is_public and not is_owner:
+            raise HTTPException(status_code=404, detail="القائمة غير موجودة")
+        data = _serialize_list(s, lst)
+        data["is_owner"] = is_owner
+        return data
+
+
+# ---------------------------------------------------------------------------
+# Comments (per manga, optionally per chapter; same moderation for both)
 # ---------------------------------------------------------------------------
 
 _COMMENT_MAX_LEN = 1000
@@ -3254,10 +3572,13 @@ def _serialize_comment(session, comment: models.Comment,
             models.UserProgress.user_id == comment.user_id,
             models.UserProgress.read == True)) or 0  # noqa: E712
     level = auth.reading_level(int(chapters_read))
+    chapter = (session.get(models.Chapter, comment.chapter_id)
+               if comment.chapter_id else None)
     return {
         "id": comment.id,
         "manga_id": comment.manga_id,
         "chapter_id": comment.chapter_id,
+        "chapter_number": chapter.number if chapter else None,
         # Plain text only; the frontend renders it as a text node (no HTML).
         "body": comment.body,
         "created_at": _iso(comment.created_at),

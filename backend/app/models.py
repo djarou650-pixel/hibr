@@ -371,3 +371,38 @@ class Rating(Base):
     score = Column(Integer, nullable=False)  # 1..5, validated in main.py
     created_at = Column(DateTime, default=utcnow, nullable=False)
     updated_at = Column(DateTime, default=utcnow, nullable=False)
+
+
+class ReadingList(Base):
+    """A reader's custom list of works, shareable by an unguessable token.
+
+    Public lists are viewable by anyone with the share link
+    (#/list/<share_token>); private lists only by their owner.
+    """
+
+    __tablename__ = "reading_lists"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"),
+                     nullable=False, index=True)
+    title = Column(String(80), nullable=False)
+    description = Column(Text, nullable=True)
+    is_public = Column(Boolean, default=True, nullable=False, server_default="1")
+    share_token = Column(String(48), nullable=False, unique=True, index=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, nullable=False)
+
+
+class ReadingListItem(Base):
+    """One work inside a reading list (unique per list+manga)."""
+
+    __tablename__ = "reading_list_items"
+    __table_args__ = (UniqueConstraint("list_id", "manga_id",
+                                       name="uq_reading_list_item"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    list_id = Column(Integer, ForeignKey("reading_lists.id", ondelete="CASCADE"),
+                     nullable=False, index=True)
+    manga_id = Column(String, ForeignKey("manga.id", ondelete="CASCADE"),
+                      nullable=False, index=True)
+    added_at = Column(DateTime, default=utcnow, nullable=False)

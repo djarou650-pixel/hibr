@@ -141,6 +141,11 @@ def run_migrations() -> None:
         # databases where it was created without the unique/index columns.
         "CREATE UNIQUE INDEX IF NOT EXISTS uq_push_subscriptions_endpoint ON push_subscriptions (endpoint)",
         "CREATE INDEX IF NOT EXISTS ix_push_subscriptions_user ON push_subscriptions (user_id)",
+        # reading_lists / reading_list_items are new tables made by create_all.
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_reading_lists_token ON reading_lists (share_token)",
+        "CREATE INDEX IF NOT EXISTS ix_reading_lists_user ON reading_lists (user_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_reading_list_item ON reading_list_items (list_id, manga_id)",
+        "CREATE INDEX IF NOT EXISTS ix_reading_list_items_list ON reading_list_items (list_id)",
         "CREATE INDEX IF NOT EXISTS ix_manga_catalog_only ON manga (catalog_only)",
         "CREATE INDEX IF NOT EXISTS ix_manga_last_new_chapter ON manga (last_new_chapter_at)",
     ):
