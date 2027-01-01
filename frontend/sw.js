@@ -18,7 +18,7 @@
  */
 'use strict';
 
-const CACHE_VERSION = 'v7';
+const CACHE_VERSION = 'v8';
 const PAGES_CACHE = 'hibr-pages-v1';
 const PAGES_CACHE_MAX = 120;
 const SHELL_CACHE = `hibr-shell-${CACHE_VERSION}`;

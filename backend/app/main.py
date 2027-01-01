@@ -1677,8 +1677,11 @@ def _rankings_payload(period: str, limit: int, library_ids: set) -> dict:
         card["views_total"] = card.get("views", 0)
         card["views"] = period_views.get(card["id"], 0) if since is not None \
             else card["views_total"]
-    return {"period": period, "items": items, "fallback": True,
-            "source": "popular", "source_error": source_error, **_cache_flags()}
+    payload = {"period": period, "items": items, "fallback": True,
+               "source": "popular", "source_error": source_error, **_cache_flags()}
+    if source_error or payload.get("refreshing") or payload.get("stale") or not items:
+        return payload, 10.0, 120.0
+    return payload
 
 @app.get("/api/rankings")
 def rankings(request: Request, period: str = Query(default="daily"),
@@ -1911,7 +1914,7 @@ def _discover_payload(genre: str, status_norm: str | None, sort: str,
             if item.get("known"):
                 item["chapters_count"] = counts.get(item["id"], 0)
     lower_bound = bool(source_may_have_more)
-    return {
+    payload = {
         "items": page_items,
         "page": page,
         "per_page": per_page,
@@ -1936,6 +1939,9 @@ def _discover_payload(genre: str, status_norm: str | None, sort: str,
         "source_error": source_error,
         **_cache_flags(),
     }
+    if source_error or payload.get("refreshing") or payload.get("stale"):
+        return payload, 10.0, 120.0
+    return payload
 
 @app.get("/api/discover")
 def discover(request: Request,
@@ -1943,7 +1949,7 @@ def discover(request: Request,
              status: str = Query(default="", max_length=30),
              sort: str = Query(default="popular"),
              year: int | None = Query(default=None, ge=1900, le=2100),
-             page: int = Query(default=1, ge=1),
+             page: int = Query(default=1, ge=1, le=100),
              per_page: int = Query(default=24, ge=1, le=60)):
     """Browse/filter manga: catalog pool plus deeper source listings.
 
@@ -1969,8 +1975,9 @@ def discover(request: Request,
                 payload, _library_ids_for_request(request), ("items",))
         return _cached_json(request, payload, cache_status)
     library_ids = _library_ids_for_request(request)
-    payload = _discover_payload(
+    built = _discover_payload(
         genre, status_norm, sort, year, page, per_page, library_ids)
+    payload = built[0] if isinstance(built, tuple) else built
     return _cached_json(request, payload, "bypass")
 
 def _time_ago_ar(dt: datetime | None) -> tuple[str | None, int | None]:
@@ -2115,7 +2122,7 @@ def _latest_chapters_payload(limit: int, offset: int,
 @app.get("/api/latest-chapters")
 def latest_chapters(request: Request,
                     limit: int = Query(default=30, ge=1, le=100),
-                    offset: int = Query(default=0, ge=0, le=100000)):
+                    offset: int = Query(default=0, ge=0, le=1000)):
     """Newest chapters across the pool, with time-ago data + pagination.
 
     Synced chapter rows merge with catalog latest-update info. The first
@@ -3879,4 +3886,10 @@ async def not_found(request, exc):  # noqa: ANN001
 </div>
 """,
             status_code=404, cache_control="no-cache")
-    return JSONResponse(status_code=404, content={"detail": getattr(exc, "detail", "Not found")})
+    return JSONResponse(status_code=404, content={"detail": (getattr(exc, "detail", None) if getattr(exc, "detail", None) not in (None, "Not Found", "Not found") else "الصفحة أو العنصر غير موجود")})
+
+
+@app.exception_handler(422)
+async def validation_error(request, exc):  # noqa: ANN001
+    return JSONResponse(status_code=422,
+                        content={"detail": "تحقق من البيانات المدخلة وحاول مرة أخرى."})

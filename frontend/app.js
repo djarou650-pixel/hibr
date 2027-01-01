@@ -410,6 +410,7 @@ function getToken() {
   try { return localStorage.getItem('hibr.token') || ''; } catch { return ''; }
 }
 function setToken(token) {
+  if (typeof clearApiCache === 'function') clearApiCache();
   try {
     if (token) localStorage.setItem('hibr.token', token);
     else localStorage.removeItem('hibr.token');
@@ -439,7 +440,37 @@ function requestPin(message) {
   return false;
 }
 
-async function api(path, { method = 'GET', body } = {}, retried = false) {
+
+/* Client response cache: section switches render instantly from memory;
+   stale entries refresh in background. Keyed by auth state. */
+const apiCache = new Map();
+const CACHEABLE = ['/home','/discover','/latest-chapters','/rankings','/library','/me/profile','/me/history'];
+function cacheKey(path){ return path + '|' + (getToken() ? 'u' : 'g'); }
+function clearApiCache(){ apiCache.clear(); }
+
+async function api(path, opts = {}, retried = false) {
+  const { method = 'GET', body, fresh = false } = opts;
+  const cacheable = method === 'GET' && !fresh && CACHEABLE.some((p) => path === p || path.startsWith(p + '?') || path.startsWith(p + '/'));
+  if (cacheable && !retried) {
+    const hit = apiCache.get(cacheKey(path));
+    if (hit) {
+      const age = Date.now() - hit.at;
+      if (age < 90000) return JSON.parse(JSON.stringify(hit.data));
+      if (age < 600000 && !hit.refreshing) {
+        hit.refreshing = true;
+        api(path, { fresh: true }).then((d) => apiCache.set(cacheKey(path), { data: d, at: Date.now() }))
+          .catch(() => { hit.refreshing = false; });
+        return JSON.parse(JSON.stringify(hit.data));
+      }
+    }
+  }
+  const data = await apiFetch(path, { method, body }, retried);
+  if (cacheable) apiCache.set(cacheKey(path), { data: JSON.parse(JSON.stringify(data)), at: Date.now() });
+  if (method !== 'GET') clearApiCache();
+  return data;
+}
+
+async function apiFetch(path, { method = 'GET', body } = {}, retried = false) {
   const init = { method, headers: {} };
   const pin = getPin();
   if (pin) init.headers['X-Hibr-Pin'] = pin;
@@ -469,7 +500,7 @@ async function api(path, { method = 'GET', body } = {}, retried = false) {
   }
   if (resp.status === 401 && data && data.pin_required && !retried) {
     setPin('');
-    if (requestPin(data.detail)) return api(path, { method, body }, true);
+    if (requestPin(data.detail)) return apiFetch(path, { method, body }, true);
     const pinErr = new Error(data.detail || 'هذا الخادم محمي برمز دخول');
     pinErr.status = resp.status;
     throw pinErr;
@@ -512,7 +543,7 @@ function fmtDate(iso) {
 
 function displayTitle(m) {
   if (!m) return 'بدون عنوان';
-  return (m.title && m.title.trim()) || m.title_ar || 'بدون عنوان';
+  return (m.title_ar && m.title_ar.trim()) || (m.title && m.title.trim()) || 'بدون عنوان';
 }
 
 function firstLetter(s) {
@@ -1071,6 +1102,8 @@ function avatarNode(user, cls = 'avatar') {
 }
 
 function updateAccountNav() {
+  const settingsBtn = document.getElementById('nav-settings');
+  if (settingsBtn) settingsBtn.classList.toggle('hidden', !(state.user && state.user.is_admin));
   const btn = document.getElementById('nav-account');
   if (!btn) return;
   const label = btn.querySelector('span:not(.avatar)');
@@ -1149,7 +1182,7 @@ function openAuthModal(mode = 'login') {
     later.addEventListener('click', closeModal);
     const note = verification && verification.sent
       ? `أرسلنا رمز تأكيد إلى ${state.user.email}. أدخله هنا لتفعيل إشعارات البريد.`
-      : 'حسابك جاهز للاستخدام. تأكيد البريد غير متاح حاليًا على الخادم، ويمكنك إكماله لاحقًا من ملفك الشخصي.';
+      : 'حسابك جاهز للاستخدام. يمكنك تأكيد بريدك لاحقًا من ملفك الشخصي.';
     body.replaceChildren(
       el('div', { class: 'auth-profile' }, avatarNode(state.user, 'avatar avatar-lg'),
         el('div', {}, el('b', {}, state.user.username),
@@ -1280,7 +1313,7 @@ function openAuthModal(mode = 'login') {
         onclick: () => drawForgot(username.value.trim()) }, 'نسيت كلمة المرور؟') : null,
       el('p', { class: 'modal-note' }, isLogin
         ? 'يمكنك الدخول باسم المستخدم أو ببريدك الإلكتروني.'
-        : 'سنرسل رمز تأكيد إلى بريدك. أول حساب يُنشأ على هذا الخادم يرث المكتبة وتقدم القراءة الحاليين.'));
+        : 'سنرسل رمز تأكيد إلى بريدك لتفعيل إشعارات الفصول الجديدة.'));
     username.focus();
   };
 
@@ -1377,7 +1410,7 @@ function parseRoute() {
   }
   if (parts[0] === 'library') return { name: 'library', section: 'library', params };
   if (parts[0] === 'manga' && parts[1]) return { name: 'manga', id: parts[1], params };
-  if (parts[0] === 'read' && parts[1]) return { name: 'read', chapterId: Number(parts[1]), params };
+  if (parts[0] === 'read' && /^\d+$/.test(parts[1] || '')) return { name: 'read', chapterId: Number(parts[1]), params };
   if (!parts.length) return { name: 'library', section: 'home', params };
   return { name: 'not-found', params };
 }
@@ -1548,7 +1581,14 @@ function buildProfileView(data) {
         removeAvatar,
         el('a', { class: 'btn btn-ghost btn-sm', href: '#/library' }, icon('book'), 'مكتبتي'),
         el('a', { class: 'btn btn-ghost btn-sm', href: '#/history' }, icon('history'), 'سجل القراءة')))));
-  view.append(levelCard, statsGrid);
+  const tabs = el('nav', { class: 'profile-tabs', 'aria-label': 'أقسام الملف الشخصي' },
+    [['#/library', 'book', 'مكتبتي'], ['#/history', 'history', 'سجل القراءة'],
+     ['#/discover', 'compass', 'اكتشف'], ['#/latest', 'clock', 'أحدث الفصول']]
+      .map(([href, ic, label]) => el('a', { class: 'profile-tab', href }, icon(ic), label)),
+    el('button', { class: 'profile-tab', type: 'button',
+      onclick: () => document.getElementById('profile-settings')?.scrollIntoView({ behavior: 'smooth' }) },
+      icon('settings'), 'الإعدادات'));
+  view.append(levelCard, statsGrid, tabs);
 
   // ---- email + notifications settings ----
   const emailBox = el('section', { class: 'profile-card' },
@@ -1569,7 +1609,7 @@ function buildProfileView(data) {
         state.user = d.user;
         toast(d.email_verification && d.email_verification.sent
           ? 'أُرسل رمز التأكيد إلى بريدك.'
-          : 'حُفظ بريدك. إرسال الرمز غير متاح حاليًا على الخادم.', 'success');
+          : 'حُفظ بريدك. يمكنك طلب الرمز لاحقًا من هنا.', 'success');
         renderProfileView();
       } catch (e) { toast(e.message, 'error'); sendBtn.disabled = false; }
     });
@@ -1600,8 +1640,9 @@ function buildProfileView(data) {
   emailBox.append(el('label', { class: 'switch profile-switch' }, notifyToggle,
     el('span', { class: 'switch-track' }),
     el('span', {}, 'إشعار بالبريد عند نزول فصل جديد لمانغا أتابعها')));
-  view.append(emailBox);
-  view.append(buildPushOptIn({ card: true }));
+  const settingsBox = el('div', { id: 'profile-settings', class: 'profile-settings' });
+  settingsBox.append(el('h2', { class: 'section-title profile-settings-title' }, icon('settings'), 'الإعدادات'), emailBox, buildPushOptIn({ card: true }));
+  view.append(settingsBox);
   if (user.is_admin) view.append(buildAdminStatsSection(), buildAdminReportsSection());
   return view;
 }
@@ -1662,7 +1703,7 @@ function renderHero() {
   return el(
     'section',
     { class: 'hero' },
-    el('div', { class: 'hero-eyebrow' }, 'قارئ مانغا عربي · يعمل محليًا'),
+    el('div', { class: 'hero-eyebrow' }, 'قارئ مانغا عربي · خفيف وسريع'),
     el('h1', { class: 'hero-title' }, 'مانغا عربية، ', el('em', {}, 'خفيفة وسريعة'), '.'),
     el('p', { class: 'hero-sub' }, 'ابحث عن مانغا مترجمة للعربية وأضفها لمكتبتك: نراقب الفصول الجديدة ونفتح الصفحات بسرعة، صفحة صفحة دون انتظار تحميل الفصل كاملًا.'),
     el('div', { class: 'searchbox' }, icon('search', 'search-ico'), input, searchBtn),
@@ -1820,10 +1861,13 @@ async function loadHome() {
     if (state.home.user) state.user = state.home.user;
     updateAccountNav();
     applyLibraryData({ items: state.home.library || [], continue: state.home.continue || [] }, true);
-  } catch {
+  } catch (e) {
     state.home = null;
+    state.homeError = e.message;
   }
   state.homeLoading = false;
+  const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 800));
+  idle(() => { ['/discover?page=1','/latest-chapters?limit=40&offset=0','/rankings?period=weekly&limit=50'].forEach((p) => api(p).catch(() => {})); });
   if (state.route.name === 'library' && state.search.results === null && !state.search.loading) {
     renderLibraryRegion();
   }
@@ -1877,6 +1921,12 @@ function renderHomeSection(title, items, opts = {}) {
 function renderHomeSections() {
   const wrap = el('div', {});
   const home = state.home;
+  if (!home && state.homeError) {
+    wrap.append(emptyState('تعذّر تحميل الرئيسية', 'حدث خلل مؤقت. أعد المحاولة بعد لحظات.',
+      el('button', { class: 'btn btn-primary btn-sm', type: 'button',
+        onclick: () => { state.homeError = null; loadHome(); } }, icon('sync'), 'إعادة المحاولة')));
+    return wrap;
+  }
   if (!home) {
     wrap.append(el('div', { class: 'manga-grid' }, Array.from({ length: 6 }, () =>
       el('div', {}, el('div', { class: 'skeleton skeleton-cover' }),
@@ -2019,7 +2069,7 @@ function renderSearchCard(item) {
   return card;
 }
 
-async function addManga(item) {
+async function addManga(item, openAfter = false) {
   if (!requireLogin('سجّل الدخول أولًا لإضافة المانغا إلى مكتبتك.')) return;
   if (state.search.adding[item.id]) return;
   state.search.adding[item.id] = true;
@@ -2032,6 +2082,7 @@ async function addManga(item) {
     if (detail.stale) toast(detail.message || 'المصدر غير متاح مؤقتًا — نعرض نسخة محفوظة', 'info');
     delete state.search.adding[item.id];
     state.home = null; loadHome(); loadLibrary();
+    if (openAfter) openManga(detail.id || item.id);
   } catch (e) {
     delete state.search.adding[item.id];
     toast(e.message, 'error');
@@ -2572,7 +2623,7 @@ function buildDetailView(d) {
     },
   }, icon('plus'), d.catalog_only ? 'أضف إلى مكتبتي واجلب الفصول' : 'أضف إلى مكتبتي') : null;
   const delBtn = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', onclick: () => removeFromDetail(d) }, icon('trash'), 'إزالة');
-  const untranslated = Number(d.stats.untranslated) || 0;
+  const untranslated = Number((d.stats || {}).untranslated) || 0;
   const bulkBtn = el('button', {
     class: 'btn btn-ghost btn-sm',
     type: 'button',
@@ -2629,7 +2680,7 @@ function buildDetailView(d) {
         chips.length ? el('div', { class: 'detail-chips' }, chips) : null,
         descNode,
         el('div', { class: 'detail-stats' },
-          el('span', { class: 'stat' }, el('b', {}, String(d.stats.total)), 'فصلًا'),
+          el('span', { class: 'stat' }, el('b', {}, String((d.stats || {}).total)), 'فصلًا'),
           el('span', { class: 'stat' }, el('b', {}, String(d.stats.translated)), 'جاهز للقراءة'),
           d.stats.new > 0 ? el('span', { class: 'stat' }, el('b', {}, String(d.stats.new)), 'جديد') : null,
           d.stats.translating > 0 ? el('span', { class: 'stat' }, el('b', {}, String(d.stats.translating)), 'قيد الترجمة') : null
@@ -4325,6 +4376,7 @@ function closeModal() {
 }
 
 async function openSettings() {
+  if (!state.user || !state.user.is_admin) { toast('هذه الإعدادات لمدير الموقع فقط.', 'info'); return; }
   let s = state.settings;
   if (!s) {
     try {
@@ -4809,7 +4861,7 @@ function buildHeroCarousel(rawItems) {
           el('div', { class: 'detail-actions' },
             el('button', { class: 'btn btn-primary btn-lg', type: 'button',
               'aria-label': `${item.in_library ? 'تابع قراءة' : 'أضف وابدأ قراءة'} ${displayTitle(item)}`,
-              onclick: () => (item.in_library ? openManga(item.id) : addManga(item)) },
+              onclick: () => (item.in_library ? openManga(item.id) : addManga(item, true)) },
               icon('play'), item.in_library ? 'تابع القراءة' : 'أضف وابدأ القراءة'),
             el('a', { class: 'btn btn-ghost btn-lg', href: '#/rankings' }, icon('trophy'), 'التصنيفات')))));
     if (idx !== 0) slide.inert = true;
@@ -5267,7 +5319,7 @@ function renderRankingsView() {
             : null),
         views ? el('span', { class: 'rank-score' }, `${fmtCompact(views)} قراءة`) : null,
         el('span', { class: 'btn btn-ghost btn-sm', 'aria-hidden': 'true' },
-          item.in_library ? 'فتح' : 'أضف واقرأ', icon('chevron-left')));
+          item.in_library ? 'فتح' : 'أضف إلى مكتبتي', icon('chevron-left')));
       list.append(row);
     });
     region.replaceChildren(
