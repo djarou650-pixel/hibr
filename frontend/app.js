@@ -283,8 +283,10 @@ function sectionHead(title, opts = {}) {
 }
 
 /** Generic manga card used by discover / similar / rankings grids. */
+const cardCache = new Map();
 function mangaCardGeneric(raw, opts = {}) {
   const item = normalizeManga(raw);
+  if (item.id) cardCache.set(String(item.id), item);
   const title = displayTitle(item);
   const rating = ratingOf(item);
   const card = el('article', {
@@ -2504,12 +2506,33 @@ async function openNotifications() {
    Manga detail view
    -------------------------------------------------------------------------- */
 
+function lazyWhenVisible(node, fn) {
+  if (!('IntersectionObserver' in window)) { fn(); return; }
+  const io = new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) { io.disconnect(); fn(); }
+  }, { rootMargin: '600px' });
+  io.observe(node);
+}
+
 async function renderDetailView() {
   document.title = 'حِبْر — تفاصيل المانغا';
   const app = document.getElementById('app');
   const id = state.route.id;
   const back = el('div', { class: 'detail-top' }, el('a', { class: 'btn btn-ghost btn-sm', href: '#/' }, icon('arrow-right'), 'المكتبة'));
-  app.replaceChildren(el('div', { class: 'view' }, back, skeletonRows(3), skeletonGrid(6)));
+  const card = cardCache.get(String(id));
+  if (card && !hasCachedApi('/library/' + encodeURIComponent(id))) {
+    document.title = `${displayTitle(card)} — حِبْر`;
+    app.replaceChildren(el('div', { class: 'view' }, back,
+      el('section', { class: 'detail-hero' },
+        el('div', { class: 'detail-hero-inner' },
+          el('div', { class: 'detail-cover' }, coverNode(card, { eager: true })),
+          el('div', { class: 'detail-info' },
+            el('h1', { class: 'detail-title' }, displayTitle(card)),
+            el('p', { class: 'setting-help' }, 'جارٍ تحميل الفصول…')))),
+      skeletonRows(3)));
+  } else {
+    app.replaceChildren(el('div', { class: 'view' }, back, skeletonRows(3), skeletonGrid(6)));
+  }
   state.detail = null;
   try {
     const d = await api('/library/' + encodeURIComponent(id));
@@ -2963,7 +2986,7 @@ function renderCommentsSection(d) {
     el('div', { class: 'section-head' },
       el('h2', { class: 'section-title' }, 'التعليقات', count)),
     composer, list, moreBtn);
-  load(true);
+  lazyWhenVisible(section, () => load(true));
   return section;
 }
 
@@ -5775,12 +5798,12 @@ function buildSimilarSection(d) {
     // Defer so the section is attached before we may remove it.
     queueMicrotask(() => fill(cache.similar));
   } else {
-    apiSafe(`/manga/${encodeURIComponent(d.id)}/similar`).then(({ data, error }) => {
+    lazyWhenVisible(section, () => apiSafe(`/manga/${encodeURIComponent(d.id)}/similar`).then(({ data, error }) => {
       const items = error ? [] : asItems(data)
         .filter((raw) => String(normalizeManga(raw).id) !== String(d.id));
       cache.similar = items;
       if (section.isConnected || state.route.name === 'manga') fill(items);
-    });
+    }));
   }
   return section;
 }

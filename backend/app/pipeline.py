@@ -2189,6 +2189,29 @@ def chapter_has_offline(chapter_id: int) -> bool:
     return all((cdir / p.filename).exists() and (cdir / p.filename).stat().st_size > 200 for p in pages)
 
 
+def chapters_offline_map(chapter_ids) -> dict[int, bool]:
+    """Batched offline check: ONE page query for all chapters.
+
+    The detail page used to call chapter_has_offline() per chapter, opening
+    a fresh DB session + query each time -- hundreds of Neon round-trips
+    for a long series, which is why the page sat on skeletons.
+    """
+    ids=[int(i) for i in chapter_ids or []]
+    if not ids: return {}
+    with session_scope() as s:
+        rows=list(s.execute(select(models.Page.chapter_id, models.Page.filename)
+                            .where(models.Page.chapter_id.in_(ids))))
+    by_chapter: dict[int, list[str]]={}
+    for cid, filename in rows: by_chapter.setdefault(cid, []).append(filename)
+    out={}
+    for cid in ids:
+        names=by_chapter.get(cid)
+        if not names: out[cid]=False; continue
+        cdir=CHAPTERS_DIR/str(cid)
+        out[cid]=all((cdir/n).exists() and (cdir/n).stat().st_size>200 for n in names)
+    return out
+
+
 def download_chapter_offline(chapter_id: int) -> dict:
     """Cache every original page (and keep existing Arabic pages) for offline reading."""
     pages = ensure_original_pages(chapter_id)

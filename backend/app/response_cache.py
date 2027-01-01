@@ -207,6 +207,14 @@ def clear() -> None:
         _refreshing.clear()
 
 
+def invalidate(prefix: str) -> int:
+    """Drop entries whose key starts with prefix (after a write)."""
+    with _lock:
+        keys=[k for k in _entries if k.startswith(prefix)]
+        for k in keys: del _entries[k]
+        return len(keys)
+
+
 def force_stale(key: str) -> bool:
     """Test helper: move an entry into its stale window."""
     now = time.monotonic()

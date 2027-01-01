@@ -399,8 +399,8 @@ def _today_utc() -> date:
     return datetime.now(timezone.utc).date()
 
 
-def _record_view(manga_id: str) -> None:
-    """Increment today's view counter. Best-effort: never breaks the page."""
+def _record_view(manga_id: str) -> int | None:
+    """Increment today's counter; return live total (detail payload is cached)."""
     day = _today_utc()
     try:
         with session_scope() as s:
@@ -412,6 +412,9 @@ def _record_view(manga_id: str) -> None:
             ).rowcount
             if not updated:
                 s.add(models.MangaView(manga_id=manga_id, day=day, count=1))
+                s.flush()
+            return int(s.scalar(select(func.sum(models.MangaView.count)).where(
+                models.MangaView.manga_id == manga_id)) or 0)
     except IntegrityError:
         # Concurrent first view of the day won the insert; count ours too.
         try:
@@ -426,6 +429,7 @@ def _record_view(manga_id: str) -> None:
             logger.warning("view count retry failed for %s", manga_id, exc_info=True)
     except Exception:  # noqa: BLE001
         logger.warning("view count failed for %s", manga_id, exc_info=True)
+    return None
 
 
 def _rating_map(session, manga_ids) -> dict[str, tuple[float | None, int]]:
@@ -631,67 +635,94 @@ def _library_ids_for_request(request: Request) -> set:
             .where(models.UserManga.user_id == user.id)))
 
 
-def _manga_detail(manga_id: str, request: Request | None = None) -> dict:
+def _manga_detail_public(manga_id: str) -> dict:
+    """Guest-shaped detail payload (cacheable): no per-user fields."""
     with session_scope() as s:
         manga = s.get(models.Manga, manga_id)
         if manga is None or pipeline._manga_source(manga) != "asq":
             raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة العربية")
-        chapters = list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga_id)))
-        chapters = pipeline.sort_chapters(chapters)
+        chapters = pipeline.sort_chapters(
+            list(s.scalars(select(models.Chapter).where(models.Chapter.manga_id == manga_id))))
         jobs = _latest_job_map(s, [c.id for c in chapters])
-        user = _current_user(s, request)
-        progress = _progress_map(s, user.id if user else None, [c.id for c in chapters])
-        entry = _user_entry(s, user.id, manga_id) if user else None
-        chapter_list = []
-        for c in reversed(chapters):
-            downloaded = pipeline.chapter_has_offline(c.id)
-            chapter_list.append(
-                _serialize_chapter(c, jobs.get(c.id), downloaded=downloaded,
-                                   progress=progress.get(c.id), has_user=user is not None)
-            )
-        total = len(chapters)
-        new_count = sum(1 for c in chapters if c.is_new)
-        translating = sum(1 for c in chapters if c.status in ("queued", "translating"))
-        translated = sum(1 for c in chapters if c.is_translated)
-        read_ids = {cid for cid, pr in progress.items() if pr.read} if user else {c.id for c in chapters if c.read}
-        unread = sum(1 for c in chapters if c.id not in read_ids)
+        offline = pipeline.chapters_offline_map([c.id for c in chapters])
+        chapter_list = [
+            _serialize_chapter(c, jobs.get(c.id), downloaded=offline.get(c.id, False))
+            for c in reversed(chapters)
+        ]
+        read_ids = {c.id for c in chapters if c.read}
         data = _serialize_manga_brief(manga)
-        rating = _rating_summary(s, manga_id, user.id if user else None)
-        data.update(
-            {
-                "rating": rating,
-                "rating_average": rating["average"],
-                "rating_count": rating["count"],
-                "views": _views_map(s, [manga_id]).get(manga_id, 0),
-                "description": manga.description,
-                "original_language": manga.original_language,
-                "last_new_chapter_at": _iso(manga.last_new_chapter_at),
-                "watch_started_at": _iso(manga.watch_started_at),
-                "stats": {
-                    "total": total,
-                    "new": new_count,
-                    "translating": translating,
-                    "translated": translated,
-                    "unread": unread,
-                    "failed": sum(1 for c in chapters if c.status == "failed"),
-                    "paused": sum(1 for c in chapters if c.status == "paused"),
-                    "ignored": sum(1 for c in chapters if c.status == "ignored"),
-                    "untranslated": sum(
-                        1 for c in chapters if not c.is_translated and c.status in ("available", "ignored", "failed")
-                    ),
-                },
-                "chapters": chapter_list,
-                "in_library": entry is not None,
-                "user_status": entry.status if entry else None,
-                "favorite": bool(entry.favorite) if entry else False,
-                "chapters_read": len(read_ids),
-                # Overwritten by add/sync handlers when the source was stale.
-                "cached": False,
-                "stale": False,
-                "message": None,
-            }
-        )
+        rating = _rating_summary(s, manga_id)
+        data.update({
+            "rating": rating,
+            "rating_average": rating["average"],
+            "rating_count": rating["count"],
+            "views": _views_map(s, [manga_id]).get(manga_id, 0),
+            "description": manga.description,
+            "original_language": manga.original_language,
+            "last_new_chapter_at": _iso(manga.last_new_chapter_at),
+            "watch_started_at": _iso(manga.watch_started_at),
+            "stats": {
+                "total": len(chapters),
+                "new": sum(1 for c in chapters if c.is_new),
+                "translating": sum(1 for c in chapters if c.status in ("queued", "translating")),
+                "translated": sum(1 for c in chapters if c.is_translated),
+                "unread": sum(1 for c in chapters if c.id not in read_ids),
+                "failed": sum(1 for c in chapters if c.status == "failed"),
+                "paused": sum(1 for c in chapters if c.status == "paused"),
+                "ignored": sum(1 for c in chapters if c.status == "ignored"),
+                "untranslated": sum(1 for c in chapters if not c.is_translated
+                                    and c.status in ("available", "ignored", "failed")),
+            },
+            "chapters": chapter_list,
+            "in_library": False,
+            "user_status": None,
+            "favorite": False,
+            "chapters_read": len(read_ids),
+            "cached": False,
+            "stale": False,
+            "message": None,
+        })
         return data
+
+
+def _manga_detail(manga_id: str, request: Request | None = None) -> dict:
+    """Detail via response cache (SWR); per-user overlay stays live/light.
+
+    Before: every view rebuilt everything and ran one DB session per
+    chapter for the offline flag. Now repeat views do zero DB work for
+    guests, and signed-in views add only auth+progress+entry+my-rating.
+    """
+    data, _status = response_cache.get_or_build(
+        f"detail:{manga_id}", lambda: _manga_detail_public(manga_id))
+    if request is None or not _bearer_token(request):
+        return data
+    with session_scope() as s:
+        user = _current_user(s, request)
+        if user is None:
+            return data
+        chapter_ids = [c["id"] for c in data.get("chapters") or []]
+        progress = _progress_map(s, user.id, chapter_ids)
+        entry = _user_entry(s, user.id, manga_id)
+        my_rating = s.scalar(select(models.Rating.score).where(
+            models.Rating.user_id == user.id,
+            models.Rating.manga_id == manga_id))
+    read_count = 0
+    for c in data.get("chapters") or []:
+        pr = progress.get(c["id"])
+        c["read"] = bool(pr.read) if pr else False
+        c["last_page"] = int(pr.last_page) if pr else 0
+        c["last_read_at"] = _iso(pr.last_read_at) if pr else None
+        if c["read"]:
+            read_count += 1
+    data["in_library"] = entry is not None
+    data["user_status"] = entry.status if entry else None
+    data["favorite"] = bool(entry.favorite) if entry else False
+    data["chapters_read"] = read_count
+    if data.get("stats"):
+        data["stats"]["unread"] = max(0, data["stats"]["total"] - read_count)
+    if isinstance(data.get("rating"), dict):
+        data["rating"]["my_rating"] = int(my_rating) if my_rating is not None else None
+    return data
 
 
 def _asq_page_count(chapter_id: int, asq_url: str) -> int:
@@ -1201,6 +1232,7 @@ def add_library(body: AddLibraryBody, request: Request) -> dict:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     with session_scope() as s:
         _ensure_user_entry(s, user_id, manga_id)
+    response_cache.invalidate(f"detail:{manga_id}")
     detail = _manga_detail(manga_id, request)
     detail["sync_result"] = result
     detail.update(_cache_flags())
@@ -2303,8 +2335,8 @@ def admin_catalog_warm(request: Request,
 @app.get("/api/library/{manga_id}")
 def get_library_manga(manga_id: str, request: Request) -> dict:
     detail = _manga_detail(manga_id, request)  # 404s for unknown manga
-    _record_view(manga_id)
-    detail["views"] = int(detail.get("views") or 0) + 1
+    live_views = _record_view(manga_id)
+    detail["views"] = live_views if live_views is not None else int(detail.get("views") or 0) + 1
     return detail
 
 
@@ -2317,6 +2349,7 @@ def patch_library_manga(manga_id: str, body: UpdateMangaBody, request: Request) 
             raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة")
         if body.auto_translate is not None:
             manga.auto_translate = body.auto_translate
+            response_cache.invalidate(f"detail:{manga_id}")
         if body.status is not None or body.favorite is not None:
             entry = _ensure_user_entry(s, user.id, manga_id)
             if body.status is not None:
@@ -2354,6 +2387,7 @@ def sync_library_manga(manga_id: str, request: Request) -> dict:
                 manga.last_error = str(exc)[:500]
                 manga.last_checked_at = models.utcnow()
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    response_cache.invalidate(f"detail:{manga_id}")
     detail = _manga_detail(manga_id, request)
     detail["sync_result"] = result
     detail.update(_cache_flags())
@@ -2369,6 +2403,7 @@ def more_library_manga(manga_id: str, body: MoreBody, request: Request) -> dict:
         raise HTTPException(status_code=404, detail="المانغا غير موجودة في المكتبة") from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=502, detail=pipeline.friendly_error(exc)) from exc
+    response_cache.invalidate(f"detail:{manga_id}")
     detail = _manga_detail(manga_id, request)
     detail["sync_result"] = result
     detail.update(_cache_flags())
