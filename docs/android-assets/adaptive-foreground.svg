@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 432 432">
+  <!-- Adaptive icon foreground (108dp canvas, mark inside 66dp safe zone).
+       Background layer: solid #f4ede0. -->
+  <path d="M216 96 C216 96 138 202 138 266 a78 78 0 0 0 156 0 C294 202 216 96 216 96 Z"
+        fill="#c4452d" stroke="#1b1916" stroke-width="10" stroke-linejoin="round"/>
+  <circle cx="216" cy="280" r="20" fill="#fff7ec" stroke="#1b1916" stroke-width="7"/>
+</svg>

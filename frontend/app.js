@@ -305,15 +305,11 @@ function mangaCardGeneric(raw, opts = {}) {
     role: 'link',
     tabindex: '0',
     'aria-label': title,
-    onclick: () => {
-      if (item.in_library || item.chapters_count) openManga(item.id);
-      else addManga(item);
-    },
+    onclick: () => openManga(item.id),
     onkeydown: (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        if (item.in_library || item.chapters_count) openManga(item.id);
-        else addManga(item);
+        openManga(item.id);
       }
     },
   });
@@ -349,22 +345,11 @@ function mangaCardGeneric(raw, opts = {}) {
   }
   if (!opts.compact) {
     const action = el('button', {
-      class: 'btn btn-sm ' + (item.in_library ? 'btn-dark' : 'btn-primary'),
+      class: 'btn btn-sm btn-primary',
       type: 'button',
-      'aria-label': item.in_library ? `فتح صفحة ${title}` : `إضافة ${title} إلى المكتبة`,
-      onclick: async (e) => {
-        e.stopPropagation();
-        if (item.in_library || item.chapters_count) { openManga(item.id); return; }
-        action.disabled = true;
-        await addManga(item);
-        action.disabled = false;
-        if (item.in_library) {
-          action.className = 'btn btn-sm btn-dark';
-          action.replaceChildren(icon('book'), 'فتح الصفحة');
-        }
-      },
-    }, item.in_library ? icon('book') : icon('plus'),
-      item.in_library ? 'فتح الصفحة' : 'أضف إلى المكتبة');
+      'aria-label': `فتح صفحة ${title} وفصولها`,
+      onclick: (e) => { e.stopPropagation(); openManga(item.id); },
+    }, icon('book'), 'فتح الصفحة والفصول');
     card.append(el('div', { class: 'result-actions' }, action));
   }
   return card;
@@ -1883,10 +1868,7 @@ function renderHomeSection(title, items, opts = {}) {
       card.append(el('div', { class: 'card-progress' }, progressBar(pct),
         el('span', {}, `قُرئ ${item.chapters_read || 0} من ${item.chapters_count}`)));
     }
-    card.addEventListener('click', () => {
-      if (item.in_library || item.chapters_count) openManga(item.id);
-      else addManga(item);
-    });
+    card.addEventListener('click', () => openManga(item.id));
     row.append(card);
   });
   renderCards(items.slice(0, INITIAL), 0);
@@ -2028,20 +2010,7 @@ function renderSearchCard(item) {
     inLib ? el('span', { class: 'badge' }, icon('check'), 'في المكتبة') : null,
     isArabicSource ? el('span', { class: 'badge badge-ar' }, 'ترجمة عربية') : null);
 
-  let action;
-  if (inLib) {
-    action = el('a', { class: 'btn btn-dark btn-sm', href: `#/manga/${encodeURIComponent(item.id)}`, onclick: (e) => e.stopPropagation() }, icon('book'), 'فتح الصفحة');
-  } else {
-    action = el('button', {
-      class: 'btn btn-primary btn-sm',
-      type: 'button',
-      disabled: adding,
-      onclick: (e) => {
-        e.stopPropagation();
-        addManga(item);
-      },
-    }, adding ? el('div', { class: 'spinner', style: { width: '15px', height: '15px', borderWidth: '2px' } }) : icon('plus'), adding ? 'جارٍ الإضافة…' : 'أضف إلى المكتبة');
-  }
+  const action = el('a', { class: 'btn btn-primary btn-sm', href: `#/manga/${encodeURIComponent(item.id)}`, onclick: (e) => e.stopPropagation() }, icon('book'), 'فتح الصفحة والفصول');
 
   const tags = (item.tags || []).slice(0, 3);
   card.append(
@@ -2630,12 +2599,12 @@ function buildDetailView(d) {
     title: 'أضف هذا العمل إلى قائمة قراءة خاصة بك',
     onclick: () => openAddToList(d) }, icon('list'), 'أضف إلى قائمة');
   const addBtn = !d.in_library ? el('button', {
-    class: 'btn btn-primary btn-lg', type: 'button',
+    class: 'btn btn-ghost btn-lg', type: 'button',
     onclick: async () => {
       await addManga({ id: d.id, title: d.title, title_ar: d.title_ar, source: d.source });
       if (state.route.name === 'manga' && state.route.id === d.id) renderDetailView();
     },
-  }, icon('plus'), d.catalog_only ? 'أضف إلى مكتبتي واجلب الفصول' : 'أضف إلى مكتبتي') : null;
+  }, icon('plus'), 'أضف إلى مكتبتي (اختياري)') : null;
   const delBtn = el('button', { class: 'btn btn-danger-ghost btn-sm', type: 'button', onclick: () => removeFromDetail(d) }, icon('trash'), 'إزالة');
   const untranslated = Number((d.stats || {}).untranslated) || 0;
   const bulkBtn = el('button', {
@@ -2678,7 +2647,7 @@ function buildDetailView(d) {
     'aria-label': `${anyRead ? 'متابعة' : 'بدء'} قراءة ${displayTitle(d)} من الفصل ${startChapter.number}`,
     onclick: () => openReader(startChapter.id),
   }, icon('play'), anyRead
-    ? `تابع من الفصل ${startChapter.number}`
+    ? `أكمل القراءة · الفصل ${startChapter.number}`
     : `ابدأ القراءة · الفصل ${startChapter.number}`) : null;
   const detailExtras = el('div', { class: 'detail-extras',
     style: { display: 'grid', gap: '10px', marginTop: '14px' } },
@@ -2700,8 +2669,8 @@ function buildDetailView(d) {
           d.stats.translating > 0 ? el('span', { class: 'stat' }, el('b', {}, String(d.stats.translating)), 'قيد الترجمة') : null
         ),
         el('div', { class: 'detail-actions' },
-          addBtn,
           startBtn,
+          addBtn,
           statusSelect, favBtn, listBtn,
           syncBtn,
           isArabicSource ? null : bulkBtn,
@@ -4912,9 +4881,9 @@ function buildHeroCarousel(rawItems) {
               : 'ابدأ من هنا: أعمال عربية يقرأها الجميع، وفصول تفتح بسرعة صفحة صفحة.'),
           el('div', { class: 'detail-actions' },
             el('button', { class: 'btn btn-primary btn-lg', type: 'button',
-              'aria-label': `${item.in_library ? 'تابع قراءة' : 'أضف وابدأ قراءة'} ${displayTitle(item)}`,
-              onclick: () => (item.in_library ? openManga(item.id) : addManga(item, true)) },
-              icon('play'), item.in_library ? 'تابع القراءة' : 'أضف وابدأ القراءة'),
+              'aria-label': `ابدأ قراءة ${displayTitle(item)}`,
+              onclick: () => openManga(item.id) },
+              icon('play'), 'ابدأ القراءة'),
             el('a', { class: 'btn btn-ghost btn-lg', href: '#/rankings' }, icon('trophy'), 'التصنيفات')))));
     if (idx !== 0) slide.inert = true;
     return slide;
@@ -5355,12 +5324,11 @@ function renderRankingsView() {
         role: 'link',
         tabindex: '0',
         'aria-label': `المرتبة ${rank}: ${displayTitle(item)}`,
-        onclick: () => (item.in_library || item.chapters_count ? openManga(item.id) : addManga(item)),
+        onclick: () => openManga(item.id),
         onkeydown: (e) => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
-            if (item.in_library || item.chapters_count) openManga(item.id);
-            else addManga(item);
+            openManga(item.id);
           }
         },
       },
@@ -5377,7 +5345,7 @@ function renderRankingsView() {
             : null),
         views ? el('span', { class: 'rank-score' }, `${fmtCompact(views)} قراءة`) : null,
         el('span', { class: 'btn btn-ghost btn-sm', 'aria-hidden': 'true' },
-          item.in_library ? 'فتح' : 'أضف إلى مكتبتي', icon('chevron-left')));
+          'فتح الصفحة', icon('chevron-left')));
       list.append(row);
     });
     renderRankItems(items.slice(0, 20), 0);

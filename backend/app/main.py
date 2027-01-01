@@ -2388,8 +2388,41 @@ def admin_catalog_warm(request: Request,
     return pipeline.catalog_warm_once(pages=pages, enrich=enrich)
 
 
+_READING_READY: set[str] = set()
+
+
+def _ensure_chapters_for_reading(manga_id: str) -> None:
+    """Opening a work fetches its chapters directly — no library step.
+
+    Catalog-only works have metadata but no chapter rows. The first reader
+    to open one triggers the same import used when adding to a library,
+    but WITHOUT creating a user-library entry: adding stays optional.
+    Source failures are swallowed so the detail page still renders.
+    """
+    if manga_id in _READING_READY:
+        return
+    with session_scope() as s:
+        manga = s.get(models.Manga, manga_id)
+        if manga is None or pipeline._manga_source(manga) != "asq":
+            return
+        has_chapters = s.scalar(
+            select(func.count(models.Chapter.id))
+            .where(models.Chapter.manga_id == manga_id)) or 0
+        if has_chapters and not getattr(manga, "catalog_only", False):
+            _READING_READY.add(manga_id)
+            return
+    try:
+        asq.drain_fetch_metas()
+        pipeline.add_to_library(manga_id, auto_translate=False)
+        _READING_READY.add(manga_id)
+        response_cache.invalidate(f"detail:{manga_id}")
+    except Exception:  # noqa: BLE001 - detail must still render
+        logger.warning("chapter hydrate failed for %s", manga_id, exc_info=True)
+
+
 @app.get("/api/library/{manga_id}")
 def get_library_manga(manga_id: str, request: Request) -> dict:
+    _ensure_chapters_for_reading(manga_id)
     detail = _manga_detail(manga_id, request)  # 404s for unknown manga
     live_views = _record_view(manga_id)
     detail["views"] = live_views if live_views is not None else int(detail.get("views") or 0) + 1

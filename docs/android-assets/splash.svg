@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1920">
+  <!-- حبر splash screen: cream paper, centred ink drop, wordmark.
+       Keep total display under ~1s; it only covers WebView first paint. -->
+  <rect width="1080" height="1920" fill="#f4ede0"/>
+  <rect x="36" y="36" width="1008" height="1848" rx="48" fill="none" stroke="#1b1916" stroke-width="8"/>
+  <path d="M540 560 C540 560 380 782 380 916 a160 160 0 0 0 320 0 C700 782 540 560 540 560 Z"
+        fill="#c4452d" stroke="#1b1916" stroke-width="14" stroke-linejoin="round"/>
+  <circle cx="540" cy="942" r="42" fill="#fff7ec" stroke="#1b1916" stroke-width="10"/>
+  <text x="540" y="1240" text-anchor="middle" font-family="serif" font-size="170" font-weight="700" fill="#1b1916">حِبْر</text>
+  <text x="540" y="1350" text-anchor="middle" font-family="sans-serif" font-size="52" fill="#c4452d">اقرأ المانغا بالعربية</text>
+</svg>

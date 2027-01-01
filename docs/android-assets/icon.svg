@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- حبر app icon: hand-drawn paper/ink identity. Cream paper, ink border,
+       red ink drop. Export PNG 512x512 (and 192) from this master. -->
+  <rect x="10" y="10" width="492" height="492" rx="96" fill="#f4ede0" stroke="#1b1916" stroke-width="14"/>
+  <path d="M256 84 C256 84 142 238 142 330 a114 114 0 0 0 228 0 C370 238 256 84 256 84 Z"
+        fill="#c4452d" stroke="#1b1916" stroke-width="12" stroke-linejoin="round"/>
+  <circle cx="256" cy="348" r="30" fill="#fff7ec" stroke="#1b1916" stroke-width="8"/>
+  <path d="M96 452 q80 -22 160 0 q80 22 160 0" fill="none" stroke="#1b1916" stroke-width="10" stroke-linecap="round"/>
+</svg>

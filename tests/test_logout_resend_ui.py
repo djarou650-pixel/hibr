@@ -69,10 +69,10 @@ class LogoutResendUiTests(unittest.TestCase):
         self.assertIn("البريد الإلكتروني (اختياري)", js)
         self.assertIn("chapter-search", js)
         # Asset version bumped everywhere
-        self.assertIn("/app.js?v=24", index)
-        self.assertIn("/styles.css?v=24", index)
-        self.assertIn("/app.js?v=24", sw)
-        self.assertIn("CACHE_VERSION = 'v14'", sw)
+        self.assertIn("/app.js?v=25", index)
+        self.assertIn("/styles.css?v=25", index)
+        self.assertIn("/app.js?v=25", sw)
+        self.assertIn("CACHE_VERSION = 'v15'", sw)
 
     def test_no_verification_and_logout_revokes(self):
         with mock.patch.object(mailer, "send_verification_code") as send:

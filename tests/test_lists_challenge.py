@@ -217,7 +217,7 @@ class ListsChallengeTests(unittest.TestCase):
         self.assertIn("hibr.night", js)
         self.assertIn("hibr.pageSize", js)
         self.assertIn("reader-night", js)
-        self.assertIn("app.js?v=24", html)
+        self.assertIn("app.js?v=25", html)
         # email verification must not come back
         self.assertNotIn("غير مؤكد", js)
 
